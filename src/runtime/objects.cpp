@@ -221,10 +221,16 @@ Value Machine::getIndex(Value base, Value key, std::optional<Signal> *escape) {
                                                        : Value{};
         if (o->flavor == Flavor::Array && i < o->elements.size() && !o->elements[i].is(Tag::Empty))
             return o->elements[i];
+        if (o->flavor == Flavor::Proxy)
+            return proxyGet(o, numberText(i), base, -1, key);
     }
-    if (shapeKeys && key.is(Tag::String) && base.is(Tag::Object)) {
+    if (base.is(Tag::Object) && key.is(Tag::String)) {
         auto *object = base.object();
-        if (auto *shape = object->shape(); shape && !shape->nonEnumerable) {
+        if (auto value = readForwardedField(object, key); !value.is(Tag::Empty))
+            return value;
+        if (object->flavor == Flavor::Proxy)
+            return proxyGet(object, propertyKey(key), base, -1, key);
+        if (auto *shape = object->shape(); shapeKeys && shape && !shape->nonEnumerable) {
             const auto &entry = (*shapeKeys)[shapeKeysSlot(*shape)];
             if (entry.shape == shape && entry.values) {
                 const auto &keys = entry.values->values;
@@ -389,7 +395,7 @@ Value Machine::getNamed(Value base, int id, std::optional<Signal> *escape) {
             continue;
         }
         if (o->flavor == Flavor::Proxy)
-            return proxyGet(o, key, base);
+            return proxyGet(o, key, base, id);
         if (o->flavor == Flavor::ModuleNamespace)
             return getFrom(o, key, base);
         if (o->flavor == Flavor::Array && key == "length")

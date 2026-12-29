@@ -1665,7 +1665,29 @@ class Machine {
     Value proxyBuiltin(Native, Object *, std::span<const Value>, bool);
     Value proxyCall(Object *, Value, std::span<const Value>, Object *newTarget);
     Value keyValue(const std::string &);
-    Value proxyGet(Object *, const std::string &, Value);
+    Value proxyGet(Object *, const std::string &, Value, int atom = -1, Value input = Value::empty());
+    // The trap can forward the same string via target[key] or Reflect.get.
+    // Cache only its conversion for the duration of the call, never a slot
+    // or a value. Re-check the current layout on every read.
+    struct ForwardedKey {
+        String *name;
+        const std::string &key;
+        int atom;
+        uint32_t index;
+    };
+    const ForwardedKey *forwardedKey = nullptr;
+    Value readForwardedField(Object *object, Value key) {
+        if (!forwardedKey || !key.is(Tag::String) || key.stringCell() != forwardedKey->name)
+            return Value::empty();
+        if (auto *shape = object->shape()) {
+            const auto &name = *forwardedKey;
+            const int slot = name.atom >= 0 ? shapedOffset(shape, name.atom) : shape->find(name.key);
+            if (slot >= 0)
+                return object->elements[slot];
+        } else if (object->flavor == Flavor::Array && forwardedKey->index < object->elements.size())
+            return object->elements[forwardedKey->index];
+        return Value::empty();
+    }
     bool proxySet(Object *, const std::string &, Value, Value, bool throwOnReject);
     bool proxyHas(Object *, const std::string &);
     bool proxyDelete(Object *, const std::string &);

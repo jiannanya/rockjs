@@ -48,6 +48,10 @@ class MemoryAccount final : public std::pmr::memory_resource {
     }
     bool tryReserve(size_t);
     void checkAvailable(size_t) const;
+    size_t headroom() const {
+        auto lock = guard();
+        return (limit ? limit : ~size_t{0}) - used;
+    }
     void setLimit(size_t);
     void reserve(size_t);
     void release(size_t) noexcept;

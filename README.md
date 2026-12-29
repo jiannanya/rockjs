@@ -9,6 +9,7 @@ rockjs 是一个用 C++20 编写的 JavaScript 字节码解释器，提供命令
 ```sh
 cmake --preset release
 cmake --build --preset release
+ctest --test-dir build/release --output-on-failure
 
 build/release/rockjs -e 'function add(a,b){return a+b} print(add(20,22))'
 build/release/rockjs --backend=stack example.js
@@ -17,6 +18,8 @@ build/release/rockjs --check example.js
 build/release/rockjs example.js first second
 build/release/rockjs --std example.js
 ```
+
+独立构建时，`rockjs_runtime_tests` 在栈和寄存器后端检查代理语义、宿主批量读取、内存限额与垃圾回收。用 `cmake --build --preset release --target rockjs_runtime_perf` 构建微基准，再运行 `build/release/rockjs_runtime_perf`。每个场景预热 3 次、采样 25 次，输出耗时分位数、采样期间的 GC 次数、该上下文的计费峰值及一次手动回收后的占用。计时前后校验结果，耗时不参与测试通过条件。
 
 `-` 从标准输入读取源码。`scriptArgs[0]` 是脚本名，其余项依次对应命令行参数。`--check` 执行解析和字节码生成。CLI 支持导入 `std` 和 `os` 原生模块，`--std` 同时把两个模块的命名空间挂到全局对象上。宿主模块提供缓冲文件和文件描述符读写、格式化输出、文件元数据、符号链接、管道、环境变量、目录操作和定时器。POSIX 平台还支持文件描述符就绪回调。`std.evalScript` 支持顶层 `await`，`std.parseExtJSON` 接受扩展 JSON 格式，`std.exit` 可指定 CLI 的退出状态。语法错误和未捕获异常使进程以非零状态退出。
 
@@ -143,6 +146,10 @@ C++ 宿主可通过 `makeArrayBuffer` 将字节移入 JavaScript 缓冲区，或
 
 `Context::evaluateScript` 返回脚本完成值。宿主可用 `getProperty` 和 `setProperty` 读写属性，用 `call` 指定调用接收者，用 `construct` 指定构造目标。`makeFunction` 将 C++ 回调公开为 JavaScript 函数。回调可以读写属性、调用函数和构造对象，Promise 任务在最外层执行返回前处理。Context 可创建 `undefined`、`null`、对象、布尔值、数字和 UTF-16 字符串的值句柄。`ValueHandle` 在所属 Context 开放期间保活对应 JavaScript 值，并提供 `kind`、`asBoolean`、`asNumber` 和 `asString`。值句柄和 Context 在所属线程使用。[C++ 嵌入接口](include/rockjs/engine.hpp)
 
+当宿主需要读取一批记录时，`Context::visitDataRecords(array, visitor)` 先检查整个数组。它支持连续的普通对象数组，按插入顺序提供每行自身可枚举的字符串字段。字段值可为 `undefined`（`std::monostate`）、`null`、布尔值、双精度数或 UTF-8 字符串。字段名和 `span` 只在本次回调内有效，宿主可移走字符串值。不要在回调内重新执行同一个 Context。回调抛出的异常直接传给宿主。
+
+遇到代理、访问器、空洞、整数索引属性、嵌套对象或不支持的存储布局时，返回 `false`，既不执行脚本也不调用回调。宿主这时可按原有顺序使用 `getPropertyAtIndex`、`ownPropertyKeys` 和 `getPropertyByKey` 逐项读取。空数组返回 `true` 且不调用回调。
+
 `Context::makeRealm` 创建拥有独立全局环境和内建原型的 Realm。用 `globalObject(realm)` 取得该 Realm 的全局对象，用 `evaluateScript(realm, source)` 执行脚本。同一 Context 的 Realm 可交换值句柄，并共享 Promise 作业队列。[C++ 嵌入接口](include/rockjs/engine.hpp)
 
 `evaluateScriptWithThis` 允许宿主指定脚本顶层的 `this`，并可同时指定 Realm。严格脚本保留传入的值，非严格脚本按 JavaScript 规则转换接收者，脚本声明继续写入选定 Realm 的全局环境。
@@ -221,7 +228,7 @@ ctx.setGCThreshold(0);
 ```
 
 - `memoryLimit` 和 `setMemoryLimit(bytes)` 以字节为单位，传入 0 取消限额。新上限低于当前计费量时，调用抛出 `rockjs::MemoryLimitExceeded` 并保留原限额。所有 Realm 和子 Worker 共用所属 Context 的同一预算。一次性入口 `runWithOptions` 和 `checkWithOptions` 各自使用独立预算。
-- `gcThreshold` 和 `setGCThreshold(bytes)` 控制下一轮自动回收。引擎按对象和后备存储的分配压力估算，以 64 字节为单位向上取整，到达阈值后在安全点回收。0 恢复自适应策略。新 Worker 继承创建时的阈值，之后各堆独立回收。调整阈值不会修改内存限额。
+- `gcThreshold` 和 `setGCThreshold(bytes)` 控制下一轮自动回收。引擎按对象和后备存储的分配压力估算，以 64 字节为单位向上取整，到达阈值后在安全点回收。0 恢复自适应策略。若连续两次回收后仍保留大量字符串，自动模式会增加下一轮分配预算。增量最多为 1,024 个计费单位（约 64 KiB），且不超过剩余额度的 1/64。计费单位用于调度回收，实际分配仍受内存上限约束。新 Worker 继承创建时的阈值，之后各堆独立回收。调整阈值不会修改内存限额。
 - 初始化、编译或运行时预算不足会抛出宿主异常 `rockjs::MemoryLimitExceeded`，脚本里的 `try/catch` 无法拦截。扩容失败保留原缓冲区及其内容。已执行的脚本副作用会保留，宿主可释放句柄、回收或提高限额后再执行。超限不会强制在分配现场执行 GC。底层分配器失败仍走原有的 `std::bad_alloc` 或相应内建函数的脚本错误路径。
 - `memoryUsage()` 在所属线程返回[内存快照](include/rockjs/memory_usage.hpp)。`allocatedBytes` 是当前计费字节，包含待回收对象及保留的堆页。`peakAllocatedBytes` 记录预算预留的历史峰值。`memoryLimit` 是当前上限。这三个值包含 Worker。`gcCount`、`gcThreshold`、`heap` 和程序记录计数描述当前引擎实例，堆容量与 CLI `--dump` 共用统计口径。
 

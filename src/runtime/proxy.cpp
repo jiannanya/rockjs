@@ -1,5 +1,7 @@
+#include "frontend/lexer.hpp"
 #include "runtime/object_payload.hpp"
 #include "vm/machine.hpp"
+#include <algorithm>
 #include <cmath>
 #include <unordered_set>
 #include <utility>
@@ -26,7 +28,8 @@ struct Machine::ProxyTrap {
         handler = slots.handler;
         if (!handler.is(Tag::Object))
             vm.error("TypeError", "revoked proxy");
-        method = vm.get(handler, name);
+        const auto *slot = handler.object()->shape() ? handler.object()->readShapedField(name) : nullptr;
+        method = slot ? *slot : vm.get(handler, name);
         if (!method.nullish() && (!method.is(Tag::Object) || !method.object()->callable()))
             vm.error("TypeError", "proxy trap is not callable");
     }
@@ -64,14 +67,55 @@ Value Machine::proxyBuiltin(Native op, Object *function, std::span<const Value> 
 }
 
 Value Machine::keyValue(const std::string &key) {
-    return !key.empty() && uint8_t(key.front()) == 255 ? symbolKeys.at(key) : text(key);
+    if (!key.empty() && uint8_t(key.front()) == 255)
+        return symbolKeys.at(key);
+    // Repeated property names also occur in set/has/descriptor traps and
+    // host enumeration. Avoid filling the weak cache with sequential indices.
+    if (key.size() < 32 && !key.empty() && (key.front() < '0' || key.front() > '9')) {
+        if (std::ranges::all_of(key, [](unsigned char c) { return c < 128; }))
+            return shortLatinString(key);
+        return shortString(utf16(key));
+    }
+    return text(key);
 }
 
-Value Machine::proxyGet(Object *proxy, const std::string &key, Value receiver) {
+namespace {
+// Inspect the current layout *after* invoking the trap. A trap can freeze
+// or redefine the property. Shaped records have data fields only, and a
+// dense array without descriptors has a writable length and ordinary slots.
+bool needsValueCheck(Object *target) {
+    if (const auto *shape = target->shape(); shape && !target->primitiveWrapper)
+        return (shape->nonConfigurable & shape->nonWritable) != 0;
+    return target->flavor != Flavor::Array || target->dictionary();
+}
+} // namespace
+
+Value Machine::proxyGet(Object *proxy, const std::string &key, Value receiver, int atom, Value input) {
     ProxyTrap trap(*this, proxy, "get");
     if (trap.method.nullish())
         return getFrom(trap.target.object(), key, receiver);
-    Value result = trap.invoke({trap.target, keyValue(key), receiver});
+    // Named bytecode already has a rooted literal. Computed keys may
+    // supply a string directly or a canonical unsigned array index.
+    Value name;
+    uint32_t index = UINT32_MAX;
+    if (input.is(Tag::String))
+        name = input;
+    else if (input.is(Tag::Number)) {
+        index = uint32_t(input.asNumber());
+        name = Value::stringReference(heap.makeString(std::string_view(key)));
+    } else if (atom >= 0 && (key.empty() || uint8_t(key.front()) != 255))
+        name = literal(atom);
+    else
+        name = keyValue(key);
+    const ForwardedKey current{name.is(Tag::String) ? name.stringCell() : nullptr, key, atom, index};
+    struct RestoreKey {
+        const ForwardedKey *&slot;
+        const ForwardedKey *previous;
+        ~RestoreKey() { slot = previous; }
+    } scope{forwardedKey, std::exchange(forwardedKey, &current)};
+    Value result = trap.invoke({trap.target, name, receiver});
+    if (!needsValueCheck(trap.target.object()))
+        return result;
     if (auto d = ownDescriptor(trap.target.object(), key); d && !d->configurable) {
         auto skip = Value::empty();
         if (d->isAccessor() ? (d->getter().is(Tag::Undefined) && !result.is(Tag::Undefined))
@@ -87,6 +131,8 @@ bool Machine::proxySet(Object *proxy, const std::string &key, Value value, Value
         return setFrom(trap.target.object(), key, value, receiver, throwOnReject);
     if (!truth(trap.invoke({trap.target, keyValue(key), value, receiver})))
         return false;
+    if (!needsValueCheck(trap.target.object()))
+        return true;
     if (auto d = ownDescriptor(trap.target.object(), key); d && !d->configurable) {
         auto skip = Value::empty();
         if (d->isAccessor() ? d->setter().is(Tag::Undefined)

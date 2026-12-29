@@ -14,6 +14,7 @@ class AllocationBudget {
     bool requested = false;
     size_t threshold = 0;
     size_t collections = 0;
+    size_t previousStrings = 0;
     MemoryAccount *owner = activeAccount;
 
   public:
@@ -40,6 +41,8 @@ class AllocationBudget {
     }
     void reset(size_t live, size_t liveStrings, size_t arenaObjects) {
         ++collections;
+        const auto lastStrings = previousStrings;
+        previousStrings = liveStrings;
         requested = false;
         if (threshold) {
             setGCThreshold(threshold);
@@ -52,11 +55,17 @@ class AllocationBudget {
             remaining = std::max<size_t>(512, live / 2 + 384);
             return;
         }
-        // Short-lived string and rope intermediates have separate backing allocations.
-        // Leave less headroom between collections when they dominate a larger heap.
-        if (live >= 2048 && liveStrings > live / 2)
+        if (live >= 2048 && liveStrings > live / 2) {
             remaining = std::max<size_t>(512, live / 18);
-        else if (live >= 8192) {
+            // A large surviving string graph is costly to trace for every
+            // handful of temporary ropes. Back off only if it persists across
+            // collections. Keep the extra allowance below 64 KiB in budget
+            // units and 1/64 of the account's remaining space.
+            if (lastStrings >= 1024 && liveStrings >= lastStrings - lastStrings / 4) {
+                const size_t extra = std::min<size_t>(1024, live / 5);
+                remaining += owner ? std::min(extra, owner->headroom() / 4096) : extra;
+            }
+        } else if (live >= 8192) {
             // Give dense graphs of arena objects more time between full traces.
             // Separately allocated storage still consumes its own part of the budget.
             const size_t compact = std::min<size_t>(live, 65536);

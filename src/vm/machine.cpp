@@ -499,6 +499,10 @@ Value Machine::callOne(Value f, Value self, std::span<const Value> args, bool co
             args.front().is(Tag::Number))
             return constructNumericDate(args.front().asNumber());
         if (!construct) {
+            if (nativeIndex == int(Native::ReflectGet) && args.size() >= 2 && args[0].is(Tag::Object)) {
+                if (auto field = readForwardedField(args[0].object(), args[1]); !field.is(Tag::Empty))
+                    return field;
+            }
             if (hasPrimitiveTypedCall(Native(nativeIndex)))
                 if (auto result = primitiveTypedCall(Native(nativeIndex), self, args); !result.is(Tag::Empty))
                     return result;

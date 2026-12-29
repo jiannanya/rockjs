@@ -154,6 +154,12 @@ class Context final {
         ValueHandle value;
     };
     enum class PropertyKeyKind { All, String, Symbol };
+    struct RecordField {
+        std::string_view name;
+        // monostate represents undefined. Keys and string values use UTF-8.
+        std::variant<std::monostate, std::nullptr_t, bool, double, std::string> value;
+    };
+    using RecordVisitor = std::function<void(std::span<RecordField>)>;
     struct PropertyDescriptor {
         struct Data {
             ValueHandle value;
@@ -265,6 +271,12 @@ class Context final {
     ValueHandle getModuleNamespace(const CompiledCode &module);
     ValueHandle getModuleImportMeta(const CompiledCode &module);
     std::string moduleName(const CompiledCode &module) const;
+    // Visit the enumerable string fields of a dense array of flat records.
+    // Unsupported layouts (including proxies, holes and accessors) return
+    // false without running script or invoking the visitor. The visitor may
+    // move out string values. Spans and names are valid only for the call.
+    // Do not re-enter this Context from the visitor. Exceptions propagate.
+    bool visitDataRecords(const ValueHandle &array, const RecordVisitor &visitor);
     ValueHandle getProperty(const ValueHandle &base, std::u16string_view name);
     void setProperty(const ValueHandle &base, std::u16string_view name, const ValueHandle &value);
     ValueHandle getPropertyByKey(const ValueHandle &base, const ValueHandle &key);

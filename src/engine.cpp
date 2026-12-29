@@ -962,6 +962,100 @@ std::optional<Context::PropertyDescriptor> Context::getOwnPropertyDescriptorByKe
     return state->readOwnProperty(state, receiver->stored.value,
                                   [&](Machine &vm) { return vm.propertyKey(property->stored.value); });
 }
+namespace {
+// Shared layout keys are in reverse insertion order. Symbols and integer
+// indices use the general enumeration path instead.
+struct RecordLayout {
+    std::array<const Shape *, Shape::maxFields> fields;
+    size_t count = 0;
+
+    void reset(const Shape *shape, bool enumerableOnly) {
+        count = 0;
+        for (auto *field = shape; field->parent; field = field->parent)
+            if (!enumerableOnly || shape->enumerable(field->size - 1))
+                fields[count++] = field;
+    }
+    const Shape &operator[](size_t i) const { return *fields[count - 1 - i]; }
+};
+
+std::string encodeString(Value value, StringEncoding encoding = StringEncoding::Utf8) {
+    if (const auto bytes = value.stringCell()->latin1View())
+        return utf8FromLatin1(*bytes);
+    return encoding == StringEncoding::Cesu8 ? cesu8(value.string()) : utf8(value.string());
+}
+} // namespace
+
+bool Context::visitDataRecords(const ValueHandle &handle, const RecordVisitor &visitor) {
+    auto owner = state;
+    const auto root = handle.requireOwner(owner);
+    auto value = root->stored.value;
+    if (!value.is(Tag::Object) || value.object()->flavor != Flavor::Array)
+        return false;
+    const auto *array = value.object();
+    if (array->indexedFields || array->length != array->elements.size())
+        return false;
+
+    State::Operation operation(*owner, owner->callbackDepth != 0);
+    auto &vm = *owner->session.machine;
+    vm.checkAgentStop();
+    const auto rows = array->elements.view();
+    // Validate before emitting any rows. A host can always fall back to
+    // ordinary access without repeating a getter, trap or visitor effect.
+    for (auto row : rows) {
+        vm.checkAgentStop();
+        if (!row.is(Tag::Object) || row.object()->flavor != Flavor::Plain)
+            return false;
+        const auto *object = row.object();
+        const auto *shape = object->shape();
+        if (!shape || shape->indexed || object->primitiveWrapper)
+            return false;
+        for (unsigned i = 0; i < shape->size; ++i) {
+            const auto field = object->elements[i];
+            if (shape->enumerable(i) && !(field.is(Tag::String) || field.is(Tag::Number) ||
+                                         field.is(Tag::Boolean) || field.nullish()))
+                return false;
+        }
+    }
+
+    // A visit can itself start in a native JS callback. While borrowing
+    // elements, disable its re-entry privilege so the rows cannot be mutated.
+    struct ReadScope {
+        size_t &depth;
+        size_t previous;
+        ~ReadScope() { depth = previous; }
+    } scope{owner->callbackDepth, std::exchange(owner->callbackDepth, 0)};
+    RecordLayout layout;
+    const Shape *last = nullptr;
+    std::vector<RecordField> fields;
+    for (auto row : rows) {
+        vm.checkAgentStop();
+        const auto *object = row.object();
+        if (last != object->shape()) {
+            last = object->shape();
+            layout.reset(last, true);
+            fields.resize(layout.count);
+        }
+        for (size_t i = 0; i < layout.count; ++i) {
+            const auto &key = layout[i];
+            const auto field = object->elements[key.size - 1];
+            auto &out = fields[i];
+            out.name = key.key;
+            if (field.is(Tag::String))
+                out.value = encodeString(field);
+            else if (field.is(Tag::Number))
+                out.value = field.asNumber();
+            else if (field.is(Tag::Boolean))
+                out.value = truth(field);
+            else if (field.is(Tag::Null))
+                out.value = nullptr;
+            else
+                out.value = std::monostate{};
+        }
+        visitor(fields);
+    }
+    return true;
+}
+
 std::vector<Context::ValueHandle> Context::ownPropertyKeys(const ValueHandle &handle, PropertyKeyKind kind,
                                                           bool enumerableOnly) {
     auto root = handle.requireOwner(state);
@@ -971,7 +1065,24 @@ std::vector<Context::ValueHandle> Context::ownPropertyKeys(const ValueHandle &ha
         auto value = root->stored.value;
         if (!value.is(Tag::Object))
             vm.error("TypeError", "property keys require an object");
+        // A host can enumerate many rows without executing another VM
+        // instruction. The handle roots the input at this collection point.
+        if (!owner->callbackDepth && vm.heap.due())
+            vm.collect();
         auto *object = value.object();
+        if (const auto *shape = object->shape(); shape && !shape->indexed &&
+            object->flavor == Flavor::Plain && !object->primitiveWrapper) {
+            if (kind == PropertyKeyKind::Symbol)
+                return;
+            // Shape keys are ordinary strings in insertion order. Avoid
+            // constructing intermediate names and re-reading descriptors.
+            RecordLayout layout;
+            layout.reset(shape, enumerableOnly);
+            result.reserve(layout.count);
+            for (size_t i = 0; i < layout.count; ++i)
+                result.push_back(State::retain(owner, vm.keyValue(layout[i].key)));
+            return;
+        }
         auto names = vm.keys(object, false, kind != PropertyKeyKind::String);
         if (kind == PropertyKeyKind::Symbol) {
             std::erase_if(names, [](const std::string &key) {
@@ -1186,10 +1297,7 @@ Context::ValueHandle Context::toString(const ValueHandle &handle) {
 std::string Context::toUtf8(const ValueHandle &handle, StringEncoding encoding) {
     const auto root = handle.requireOwner(state);
     return state->queryScript(state, [&](Machine &vm) {
-        const auto value = vm.stringValue(root->stored.value);
-        if (const auto bytes = value.stringCell()->latin1View())
-            return utf8FromLatin1(*bytes);
-        return encoding == StringEncoding::Cesu8 ? cesu8(value.string()) : utf8(value.string());
+        return encodeString(vm.stringValue(root->stored.value), encoding);
     });
 }
 Context::ValueHandle Context::toPropertyKey(const ValueHandle &handle) {
