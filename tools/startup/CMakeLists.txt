@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.25)
+project(rockjs_startup_profile LANGUAGES CXX)
+if(NOT APPLE OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+    message(FATAL_ERROR "The startup trace collector requires AppleClang on macOS")
+endif()
+
+# Separate build tree. No tracing flags or runtime hooks enter a regular build.
+set(ROCKJS_STARTUP_LAYOUT OFF CACHE BOOL "" FORCE)
+add_subdirectory(../.. engine EXCLUDE_FROM_ALL)
+add_library(rockjs_trace OBJECT trace.cpp)
+target_compile_features(rockjs_trace PRIVATE cxx_std_20)
+target_compile_options(rockjs_engine PRIVATE -finstrument-functions-after-inlining)
+target_compile_options(rockjs PRIVATE -finstrument-functions-after-inlining)
+target_sources(rockjs PRIVATE $<TARGET_OBJECTS:rockjs_trace>)
+set_property(TARGET rockjs PROPERTY RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")

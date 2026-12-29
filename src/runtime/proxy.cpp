@@ -1,0 +1,319 @@
+#include "runtime/object_payload.hpp"
+#include "vm/machine.hpp"
+#include <cmath>
+#include <unordered_set>
+#include <utility>
+
+namespace rockjs {
+// A handler getter or trap can revoke the proxy and trigger a nested collection.
+// Keep the captured target and handler alive through the invariant checks.
+struct Machine::ProxyTrap {
+    struct Scope {
+        int &depth;
+        explicit Scope(int &d) : depth(d) {
+            ++depth;
+        }
+        ~Scope() {
+            --depth;
+        }
+    } scope;
+    Machine &vm;
+    Value target, handler, method;
+    ProxyTrap(Machine &vm, Object *proxy, const char *name) : scope(vm.protectedDepth), vm(vm) {
+        vm.checkNativeStack();
+        const auto &slots = payload<ProxyObject>(proxy);
+        target = slots.target;
+        handler = slots.handler;
+        if (!handler.is(Tag::Object))
+            vm.error("TypeError", "revoked proxy");
+        method = vm.get(handler, name);
+        if (!method.nullish() && (!method.is(Tag::Object) || !method.object()->callable()))
+            vm.error("TypeError", "proxy trap is not callable");
+    }
+    Value invoke(std::initializer_list<Value> args) {
+        return vm.call(method, handler, {args.begin(), args.size()});
+    }
+};
+
+Value Machine::proxyBuiltin(Native op, Object *function, std::span<const Value> args, bool construct) {
+    if (construct != (op == Native::ProxyCtor))
+        error("TypeError", "invalid Proxy constructor call");
+    if (op == Native::ProxyRevoke) {
+        auto &target = payload<NativeObject>(function).closure;
+        if (auto *proxy = static_cast<ProxyObject *>(std::exchange(target, nullptr))) {
+            proxy->data.target = {};
+            proxy->data.handler = {};
+        }
+        return {};
+    }
+    if (args.size() < 2 || !args[0].is(Tag::Object) || !args[1].is(Tag::Object))
+        error("TypeError", "proxy target and handler must be objects");
+    auto *proxy = heap.make<ProxyObject>(nullptr, ProxyState{args[0], args[1], constructible(args[0])});
+    proxy->proxyCallable = args[0].object()->callable();
+    if (op == Native::ProxyCtor)
+        return obj(proxy);
+    auto *revoke = make(Flavor::Native, functionProto);
+    revoke->setFunctionIndex(int(Native::ProxyRevoke));
+    payload<NativeObject>(revoke).closure = proxy;
+    revoke->define("length", Value::number(0), false, false);
+    revoke->define("name", text(""), false, false);
+    auto *record = plain(objectProto);
+    record->define("proxy", obj(proxy));
+    record->define("revoke", obj(revoke));
+    return obj(record);
+}
+
+Value Machine::keyValue(const std::string &key) {
+    return !key.empty() && uint8_t(key.front()) == 255 ? symbolKeys.at(key) : text(key);
+}
+
+Value Machine::proxyGet(Object *proxy, const std::string &key, Value receiver) {
+    ProxyTrap trap(*this, proxy, "get");
+    if (trap.method.nullish())
+        return getFrom(trap.target.object(), key, receiver);
+    Value result = trap.invoke({trap.target, keyValue(key), receiver});
+    if (auto d = ownDescriptor(trap.target.object(), key); d && !d->configurable) {
+        auto skip = Value::empty();
+        if (d->isAccessor() ? (d->getter().is(Tag::Undefined) && !result.is(Tag::Undefined))
+                        : !compatibleDescriptor(*d, {skip, skip, result, skip, skip, skip}))
+            error("TypeError", "get trap violated a fixed property");
+    }
+    return result;
+}
+
+bool Machine::proxySet(Object *proxy, const std::string &key, Value value, Value receiver, bool throwOnReject) {
+    ProxyTrap trap(*this, proxy, "set");
+    if (trap.method.nullish())
+        return setFrom(trap.target.object(), key, value, receiver, throwOnReject);
+    if (!truth(trap.invoke({trap.target, keyValue(key), value, receiver})))
+        return false;
+    if (auto d = ownDescriptor(trap.target.object(), key); d && !d->configurable) {
+        auto skip = Value::empty();
+        if (d->isAccessor() ? d->setter().is(Tag::Undefined)
+                        : !compatibleDescriptor(*d, {skip, skip, value, skip, skip, skip}))
+            error("TypeError", "set trap violated a fixed property");
+    }
+    return true;
+}
+
+bool Machine::proxyHas(Object *proxy, const std::string &key) {
+    ProxyTrap trap(*this, proxy, "has");
+    auto *target = trap.target.object();
+    if (trap.method.nullish())
+        return has(target, key);
+    if (truth(trap.invoke({trap.target, keyValue(key)})))
+        return true;
+    if (auto d = ownDescriptor(target, key); d && (!d->configurable || !isExtensible(target)))
+        error("TypeError", "has trap hid a required property");
+    return false;
+}
+
+bool Machine::proxyDelete(Object *proxy, const std::string &key) {
+    ProxyTrap trap(*this, proxy, "deleteProperty");
+    if (trap.method.nullish())
+        return erase(trap.target, key, false);
+    if (!truth(trap.invoke({trap.target, keyValue(key)})))
+        return false;
+    auto *target = trap.target.object();
+    if (auto d = ownDescriptor(target, key); d && (!d->configurable || !isExtensible(target)))
+        error("TypeError", "delete trap hid a required property");
+    return true;
+}
+
+std::optional<Property> Machine::proxyOwnDescriptor(Object *proxy, const std::string &key) {
+    ProxyTrap trap(*this, proxy, "getOwnPropertyDescriptor");
+    auto *target = trap.target.object();
+    if (trap.method.nullish())
+        return ownDescriptor(target, key);
+    auto result = trap.invoke({trap.target, keyValue(key)});
+    if (!result.is(Tag::Object) && !result.is(Tag::Undefined))
+        error("TypeError", "invalid proxy descriptor");
+    auto current = ownDescriptor(target, key);
+    if (result.is(Tag::Undefined)) {
+        if (current && (!current->configurable || !isExtensible(target)))
+            error("TypeError", "descriptor trap hid a required property");
+        return {};
+    }
+    bool extensible = isExtensible(target);
+    auto r = readDescriptor(result);
+    auto boolean = [](Value v) { return Value::boolean(!v.is(Tag::Empty) && truth(v)); };
+    auto value = [](Value v) { return v.is(Tag::Empty) ? Value{} : v; };
+    Property d;
+    d.setAccessor(!r.getter.is(Tag::Empty) || !r.setter.is(Tag::Empty));
+    d.configurable = truth(r.configurable = boolean(r.configurable));
+    d.enumerable = truth(r.enumerable = boolean(r.enumerable));
+    if (d.isAccessor()) {
+        d.getter() = r.getter = value(r.getter);
+        d.setter() = r.setter = value(r.setter);
+    } else {
+        d.data() = r.value = value(r.value);
+        d.writable = truth(r.writable = boolean(r.writable));
+    }
+    if ((!current && !extensible) || (current && !compatibleDescriptor(*current, r)) ||
+        (!d.configurable &&
+         (!current || current->configurable || (!d.isAccessor() && !d.writable && current->writable))))
+        error("TypeError", "descriptor trap violated the target descriptor");
+    return d;
+}
+
+bool Machine::proxyDefine(Object *proxy, const std::string &key, PropertyRequest r, bool throwOnReject) {
+    ProxyTrap trap(*this, proxy, "defineProperty");
+    auto *target = trap.target.object();
+    if (trap.method.nullish())
+        return applyDescriptor(target, key, r, throwOnReject);
+    auto *desc = plain(objectProto);
+    auto add = [&](const char *name, Value v, bool flag = false) {
+        if (!v.is(Tag::Empty))
+            desc->define(name, flag ? Value::boolean(truth(v)) : v);
+    };
+    add("value", r.value);
+    add("writable", r.writable, true);
+    add("get", r.getter);
+    add("set", r.setter);
+    add("enumerable", r.enumerable, true);
+    add("configurable", r.configurable, true);
+    if (!truth(trap.invoke({trap.target, keyValue(key), obj(desc)})))
+        return false;
+    auto current = ownDescriptor(target, key);
+    // In the compatibility dialect this operation uses the immediate target's
+    // own flag, even when an inner Proxy would intercept isExtensible.
+    const bool extensible = program.quickJSCompatibility ? target->extensible : isExtensible(target);
+    bool fixed = !r.configurable.is(Tag::Empty) && !truth(r.configurable);
+    if (!current ? (!extensible || fixed)
+                 : (!compatibleDescriptor(*current, r) || (fixed && current->configurable) ||
+                    (!current->configurable && !current->isAccessor() && current->writable &&
+                     !r.writable.is(Tag::Empty) && !truth(r.writable))))
+        error("TypeError", "defineProperty trap violated the target descriptor");
+    return true;
+}
+
+std::vector<std::string> Machine::proxyKeys(Object *proxy) {
+    ProxyTrap trap(*this, proxy, "ownKeys");
+    auto *target = trap.target.object();
+    if (trap.method.nullish())
+        return keys(target, false, true);
+    auto list = trap.invoke({trap.target});
+    if (!list.is(Tag::Object))
+        error("TypeError", "ownKeys must return an object");
+    auto length = std::min(9007199254740991., std::max(0., std::trunc(number(get(list, "length")))));
+    std::unordered_set<std::string> unique;
+    std::vector<std::string> result;
+    for (uint64_t i = 0; i < length; ++i) {
+        auto item = get(list, std::to_string(i));
+        if (!item.is(Tag::String) && !item.is(Tag::Symbol))
+            error("TypeError", "invalid ownKeys element");
+        auto key = propertyKey(item);
+        if (!unique.insert(key).second)
+            error("TypeError", "duplicate key in ownKeys");
+        result.push_back(std::move(key));
+    }
+    bool extensible = isExtensible(target);
+    if (program.quickJSCompatibility && !payload<ProxyObject>(proxy).handler.is(Tag::Object))
+        error("TypeError", "revoked proxy");
+    auto names = keys(target, false, true);
+    for (auto &key : names) {
+        auto d = ownDescriptor(target, key);
+        if ((!extensible || (d && !d->configurable)) && !unique.contains(key))
+            error("TypeError", "ownKeys omitted a required key");
+    }
+    if (!extensible && names.size() != result.size())
+        error("TypeError", "ownKeys reported extra keys");
+    return result;
+}
+
+Object *Machine::getPrototype(Object *o) {
+    if (o->flavor != Flavor::Proxy)
+        return o->prototype;
+    ProxyTrap trap(*this, o, "getPrototypeOf");
+    auto *target = trap.target.object();
+    if (trap.method.nullish())
+        return getPrototype(target);
+    auto v = trap.invoke({trap.target});
+    if (!v.is(Tag::Object) && !v.is(Tag::Null))
+        error("TypeError", "invalid proxy prototype");
+    auto *proto = v.is(Tag::Object) ? v.object() : nullptr;
+    if (!isExtensible(target) && getPrototype(target) != proto)
+        error("TypeError", "getPrototypeOf trap violated the target prototype");
+    return proto;
+}
+
+bool Machine::setPrototype(Object *o, Object *proto) {
+    if (o->flavor == Flavor::Proxy) {
+        ProxyTrap trap(*this, o, "setPrototypeOf");
+        auto *target = trap.target.object();
+        if (trap.method.nullish())
+            return setPrototype(target, proto);
+        if (!truth(trap.invoke({trap.target, proto ? obj(proto) : Value::null()})))
+            return false;
+        if (!isExtensible(target) && getPrototype(target) != proto)
+            error("TypeError", "setPrototypeOf trap violated the target prototype");
+        return true;
+    }
+    if (o->prototype == proto)
+        return true;
+    if (!o->extensible || o->immutablePrototype)
+        return false;
+    for (auto *p = proto; p && p->flavor != Flavor::Proxy; p = p->prototype)
+        if (p == o)
+            return false;
+    o->prototype = proto;
+    return true;
+}
+
+bool Machine::isExtensible(Object *o) {
+    if (o->flavor != Flavor::Proxy)
+        return o->extensible;
+    ProxyTrap trap(*this, o, "isExtensible");
+    auto *target = trap.target.object();
+    if (trap.method.nullish())
+        return isExtensible(target);
+    bool result = truth(trap.invoke({trap.target}));
+    if (result != isExtensible(target))
+        error("TypeError", "isExtensible trap disagreed with target");
+    return result;
+}
+
+bool Machine::preventExtensions(Object *o) {
+    if (o->flavor != Flavor::Proxy) {
+        if (auto *view = payloadIf<ViewObject>(o)) {
+            const auto &buffer = payload<BufferObject>(view->buffer);
+            if (view->tracksLength || (buffer.growable && !buffer.shared()))
+                return false;
+        }
+        o->extensible = false;
+        return true;
+    }
+    ProxyTrap trap(*this, o, "preventExtensions");
+    auto *target = trap.target.object();
+    if (trap.method.nullish())
+        return preventExtensions(target);
+    bool result = truth(trap.invoke({trap.target}));
+    if (result && isExtensible(target))
+        error("TypeError", "preventExtensions trap left target extensible");
+    return result;
+}
+
+bool Machine::isArray(Value v) {
+    while (v.is(Tag::Object) && v.object()->flavor == Flavor::Proxy) {
+        v = payload<ProxyObject>(v.object()).target;
+        if (!v.is(Tag::Object))
+            error("TypeError", "revoked proxy");
+    }
+    return v.is(Tag::Object) && v.object()->flavor == Flavor::Array;
+}
+
+Value Machine::proxyCall(Object *o, Value self, std::span<const Value> args, Object *newTarget) {
+    if (newTarget && !payload<ProxyObject>(o).constructible)
+        error("TypeError", "proxy is not a constructor");
+    ProxyTrap trap(*this, o, newTarget ? "construct" : "apply");
+    if (trap.method.nullish())
+        return newTarget ? constructWithTarget(trap.target, newTarget, args)
+                         : call(trap.target, self, args);
+    if (!newTarget)
+        return trap.invoke({trap.target, self, array(args)});
+    auto result = trap.invoke({trap.target, array(args), obj(newTarget)});
+    if (!result.is(Tag::Object))
+        error("TypeError", "construct trap must return an object");
+    return result;
+}
+} // namespace rockjs

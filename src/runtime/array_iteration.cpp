@@ -1,0 +1,101 @@
+#include "vm/machine.hpp"
+#include <algorithm>
+#include <cmath>
+namespace rockjs {
+Value Machine::readArrayElementOrUndefined(Value receiver, uint64_t index) {
+    auto key = Value::constant(double(index));
+    // QuickJS probes for presence before reading an element in at() and
+    // the change-by-copy methods. Proxies can observe both operations.
+    if (program.quickJSCompatibility && !has(receiver.object(), key))
+        return {};
+    return getIndex(receiver, key);
+}
+
+Value Machine::iterateArray(Native n, Value receiver, std::span<const Value> args) {
+    using N = Native;
+    auto argument = [&](size_t i) { return i < args.size() ? args[i] : Value{}; };
+    auto *object = toObject(receiver);
+    Value self = obj(object), callback = argument(0), thisArg = argument(1);
+    auto integer = [&](Value v) {
+        double x = number(v);
+        return std::isnan(x) ? 0. : std::trunc(x);
+    };
+    int64_t len = arrayLikeLength(self);
+    if (n == N::ArrayAt) {
+        double at = integer(callback);
+        if (at < 0)
+            at += len;
+        return at < 0 || at >= len ? Value{} : readArrayElementOrUndefined(self, uint64_t(at));
+    }
+    bool search = n == N::IndexOf || n == N::LastIndexOf || n == N::ArrayIncludes;
+    bool reverse =
+        n == N::LastIndexOf || n == N::ReduceRight || n == N::FindLast || n == N::FindLastIndex;
+    bool find = n == N::Find || n == N::FindIndex || n == N::FindLast || n == N::FindLastIndex;
+    bool reduce = n == N::Reduce || n == N::ReduceRight;
+    bool visitHoles = find || n == N::ArrayIncludes;
+    if (!search && (!callback.is(Tag::Object) || !callback.object()->callable()))
+        error("TypeError", "expected callback");
+    int64_t i = reverse ? len - 1 : 0;
+    if (search && len && args.size() > 1) {
+        double from = integer(thisArg);
+        if (from < 0)
+            from += len;
+        i = int64_t(std::clamp(from, reverse ? -1. : 0., double(reverse ? len - 1 : len)));
+    }
+    Value result = reduce ? thisArg : Value{};
+    bool started = args.size() > 1, fresh = false;
+    if (n == N::Map || n == N::Filter)
+        std::tie(result, fresh) = speciesArray(self, n == N::Map ? len : 0);
+    uint64_t produced = 0;
+    for (; i >= 0 && i < len; i += reverse ? -1 : 1) {
+        Value v;
+        if (object->flavor == Flavor::Array && uint64_t(i) < object->elements.size() &&
+            !object->elements[i].is(Tag::Empty))
+            v = object->elements[i];
+        else {
+            auto key = std::to_string(i);
+            if (!visitHoles && !has(object, key))
+                continue;
+            v = get(self, key);
+        }
+        if (search) {
+            bool match = equal(callback, v) ||
+                         (n == N::ArrayIncludes && v.is(Tag::Number) && callback.is(Tag::Number) &&
+                          std::isnan(v.asNumber()) && std::isnan(callback.asNumber()));
+            if (match)
+                return n == N::ArrayIncludes ? Value::boolean(true) : Value::number(i);
+            continue;
+        }
+        if (reduce && !started) {
+            result = v;
+            started = true;
+            continue;
+        }
+        Value values[] = {result, v, Value::number(i), self};
+        auto r = call(callback, reduce ? Value{} : thisArg,
+                      std::span<const Value>(values).subspan(reduce ? 0 : 1));
+        if (reduce)
+            result = r;
+        else if (n == N::Map)
+            createElement(result, i, r, fresh);
+        else if (n == N::Every) {
+            if (!truth(r))
+                return Value::boolean(false);
+        } else if (truth(r)) {
+            if (n == N::Filter)
+                createElement(result, produced++, v, fresh);
+            else if (n == N::Some)
+                return Value::boolean(true);
+            else if (find)
+                return n == N::FindIndex || n == N::FindLastIndex ? Value::number(i) : v;
+        }
+    }
+    if (reduce && !started)
+        error("TypeError", "empty reduce without initial value");
+    if (n == N::IndexOf || n == N::LastIndexOf || n == N::FindIndex || n == N::FindLastIndex)
+        return Value::number(-1);
+    if (n == N::ArrayIncludes || n == N::Every || n == N::Some)
+        return Value::boolean(n == N::Every);
+    return result;
+}
+} // namespace rockjs
