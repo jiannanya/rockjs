@@ -92,8 +92,96 @@ int main() {
         }
     )",
            "rebuild()", 1799);
+    constexpr auto json = R"(
+        const rows = Array.from({length:2500},(_,i)=>({
+            id:i, displayName:"Item "+i, status:i%2?"active":"paused", department:"开发",
+            priority:i%8, enabled:!!(i%2), tags:["red","blue"]}));
+        const encoded=JSON.stringify(rows);
+        function decode() {
+            const copy=JSON.parse(encoded);
+            return copy.length+copy[2499].id+copy[1].tags[0].length;
+        }
+        function encode() { return JSON.stringify(rows).length === encoded.length ? rows.length : 0; }
+    )";
+    script("json_parse", json, "decode()", 5002);
+    script("json_stringify", json, "encode()", 2500);
+    constexpr auto data = R"(
+        const a=Array.from({length:10000},(_,i)=>i);
+        const b=a.slice(0,5000);
+        const record={id:1, amount:3, units:4, name:"bill"};
+        const keys=["amount","id","units","name"];
+        function lookup() {
+            let n=0;
+            for(let i=0;i<20000;i++) n+=record[keys[i%3]];
+            return n;
+        }
+        function transform() {
+            return a.filter(x=>x%2).map(x=>x*2).reduce((n,x)=>n+x,0);
+        }
+        function combine() {
+            const joined=b.concat(a,b);
+            return joined.length+joined[14999];
+        }
+        function search() {
+            let n=0;
+            for(let i=0;i<100;i++) n+=a.indexOf(9999-i);
+            return n;
+        }
+    )";
+    script("computed_fields", data, "lookup()", 53332);
+    script("array_transform", data, "transform()", 50000000);
+    script("array_concat", data, "combine()", 29999);
+    script("array_search", data, "search()", 994950);
+    script("typed_copy", R"(
+        const numbers=new Uint32Array(65536), view=new Float64Array(numbers.length);
+        numbers[65535]=1234;
+        function copy() {
+            numbers[0]++; numbers[65535]=1234;
+            view.set(numbers);
+            return view[65535]+view[0]-numbers[0];
+        }
+    )",
+           "copy()", 1234);
+    script("typed_overlap", R"(
+        const store=new ArrayBuffer(8*32768);
+        const input=new Uint16Array(store,0,32768);
+        const dest=new Float32Array(store,4,32768);
+        function move() {input.fill(257);dest.set(input);return dest[0]+dest[32767]}
+    )",
+           "move()", 514);
+    script("text_join", R"(
+        const words=Array.from({length:10000},(_,i)=>i%2?"alpha":"bravo");
+        function join(){return words.join("|").length}
+    )",
+           "join()", 59999);
     rockjs::RunOptions options;
     options.memoryLimit = 16 << 20;
+    {
+        Context host(std::cout, options);
+        measure(
+            host, "host_churn",
+            [&] {
+                size_t sum = 0;
+                for (int i = 0; i < 2000; ++i) {
+                    auto row = host.makeObject();
+                    host.setProperty(row, u"id", host.makeNumber(i));
+                    host.setProperty(
+                        row, u"name",
+                        host.makeUtf8String("Transient record from an embedding application"));
+                    sum += static_cast<size_t>(host.getProperty(row, u"id").asNumber());
+                }
+                return sum;
+            },
+            1999000);
+    }
+    script("number_strings", R"(
+        function convert() {
+            let count=0;
+            for(let i=0; i<1024; ++i) count += String(i).length;
+            return count;
+        }
+    )",
+           "convert()", 2986);
     constexpr auto input =
         R"(Array.from({length:5000},(_,i)=>({id:i,tag:'entry',value:3,label:'中文'})))";
     constexpr size_t total = 4999 * 5000 / 2 + 5000 * (2 + 3 + 5 + 5 + 5 + 3 + 6);
@@ -104,6 +192,13 @@ int main() {
     }
     Context ctx(std::cout, options);
     auto rows = ctx.evaluateScript(input);
+    measure(
+        ctx, "collect",
+        [&] {
+            ctx.collectGarbage();
+            return ctx.getProperty(rows, u"length").asNumber();
+        },
+        5000);
     measure(
         ctx, "records",
         [&] {

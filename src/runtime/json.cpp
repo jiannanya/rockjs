@@ -1,4 +1,5 @@
 #include "frontend/lexer.hpp"
+#include "runtime/string_builder.hpp"
 #include "vm/machine.hpp"
 #include <algorithm>
 #include <array>
@@ -8,7 +9,6 @@
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_set>
-#include <variant>
 
 namespace rockjs {
 namespace {
@@ -21,69 +21,7 @@ Tag boxedType(Value value) {
                : Tag::Empty;
 }
 
-class JsonOutput {
-    // Keep Latin-1 JSON in its final storage and widen only for larger code units.
-    std::variant<std::string, std::u16string> text;
-
-    template<class To, class From>
-    static void appendConverted(std::basic_string<To> &output, std::basic_string_view<From> input) {
-        const auto start = output.size();
-        if (input.size() > output.max_size() - start)
-            throw std::length_error("invalid JSON string length");
-        output.resize(start + input.size());
-        std::ranges::transform(input, output.data() + start, [](From unit) {
-            return To(static_cast<std::make_unsigned_t<From>>(unit));
-        });
-    }
-
-    std::u16string &widen() {
-        std::u16string result;
-        appendConverted(result, std::string_view(std::get<std::string>(text)));
-        return text.emplace<std::u16string>(std::move(result));
-    }
-
-  public:
-    size_t size() const { return std::visit([](const auto &buffer) { return buffer.size(); }, text); }
-    void reserveHint(size_t expected) {
-        try {
-            std::visit([&](auto &buffer) { buffer.reserve(expected); }, text);
-        } catch (const std::bad_alloc &) {
-            // Continue with incremental growth when the estimated capacity is unavailable.
-        }
-    }
-    JsonOutput &operator+=(char16_t unit) {
-        if (auto *wide = std::get_if<std::u16string>(&text))
-            wide->push_back(unit);
-        else if (unit <= UINT8_MAX)
-            std::get<std::string>(text).push_back(char(unit));
-        else
-            widen().push_back(unit);
-        return *this;
-    }
-    JsonOutput &operator+=(std::string_view latin1) {
-        if (auto *bytes = std::get_if<std::string>(&text))
-            bytes->append(latin1);
-        else
-            appendConverted(std::get<std::u16string>(text), latin1);
-        return *this;
-    }
-    JsonOutput &operator+=(std::u16string_view units) {
-        if (auto *wide = std::get_if<std::u16string>(&text))
-            wide->append(units);
-        else if (std::ranges::all_of(units, [](char16_t unit) { return unit <= UINT8_MAX; }))
-            appendConverted(std::get<std::string>(text), units);
-        else
-            widen().append(units);
-        return *this;
-    }
-    Value finish(Machine &machine) && {
-        if (auto *bytes = std::get_if<std::string>(&text))
-            return machine.latin1String(std::move(*bytes));
-        return machine.string(std::move(std::get<std::u16string>(text)));
-    }
-};
-
-void appendJsonNumber(JsonOutput &out, double value) {
+void appendJsonNumber(StringBuilder &out, double value) {
     if (!std::isfinite(value)) {
         out += "null";
     } else if (value >= INT32_MIN && value <= INT32_MAX && std::trunc(value) == value) {
@@ -97,7 +35,7 @@ void appendJsonNumber(JsonOutput &out, double value) {
 }
 
 constexpr size_t numberArrayReserveThreshold = 4096;
-void appendJsonNumbers(JsonOutput &out, std::span<const Value> values) {
+void appendJsonNumbers(StringBuilder &out, std::span<const Value> values) {
     if (values.empty())
         return;
     const auto appendAfterFirst = [&](std::span<const Value> items) {
@@ -121,7 +59,7 @@ void appendJsonNumbers(JsonOutput &out, std::span<const Value> values) {
     appendAfterFirst(values);
 }
 
-void appendQuoted(JsonOutput &out, std::u16string_view s) {
+void appendQuoted(StringBuilder &out, std::u16string_view s) {
     out += u'"';
     static constexpr char16_t hex[] = u"0123456789abcdef";
     for (size_t i = 0; i < s.size(); i++) {
@@ -164,11 +102,20 @@ void appendQuoted(JsonOutput &out, std::u16string_view s) {
     out += u'"';
 }
 
-bool appendPrimitive(JsonOutput &out, Value value) {
+bool appendPrimitive(StringBuilder &out, Value value) {
     switch (value.tag()) {
     case Tag::String: {
-        std::u16string scratch;
-        appendQuoted(out, value.stringCell()->view(scratch));
+        auto *string = value.stringCell();
+        if (const auto bytes = string->latin1View();
+            bytes && std::ranges::all_of(
+                         *bytes, [](unsigned char c) { return c >= 32 && c != '"' && c != '\\'; })) {
+            out += u'"';
+            out += *bytes;
+            out += u'"';
+        } else {
+            std::u16string scratch;
+            appendQuoted(out, string->view(scratch));
+        }
         return true;
     }
     case Tag::Boolean:
@@ -185,7 +132,7 @@ bool appendPrimitive(JsonOutput &out, Value value) {
     }
 }
 
-void appendRaw(JsonOutput &out, Value value) {
+void appendRaw(StringBuilder &out, Value value) {
     std::u16string scratch;
     const auto &source = value.object()->findProperty("rawJSON")->data();
     out += source.stringCell()->view(scratch);
@@ -200,7 +147,7 @@ bool omitted(Value value) {
 class PlainJsonWriter {
     Object *objectPrototype, *arrayPrototype;
     std::array<Object *, 32> ancestors;
-    JsonOutput output;
+    StringBuilder output;
 
     bool write(Value value, size_t depth) {
         if (appendPrimitive(output, value))
@@ -226,17 +173,30 @@ class PlainJsonWriter {
                 output += u']';
                 return true;
             }
-            bool first = true;
+            size_t written = 0;
             for (const auto item : elements) {
                 if (item.is(Tag::Empty))
                     return false;
-                if (!first)
+                if (written++)
                     output += u',';
-                first = false;
                 if (omitted(item))
                     output += "null";
                 else if (!write(item, depth + 1))
                     return false;
+                // Estimate from the first records only for a large root
+                // array. Leave room for growing numeric IDs, with a hard
+                // cap on speculative capacity.
+                if (written == 64 && !depth && elements.size() >= 256 && item.is(Tag::Object) &&
+                    item.object()->shape()) {
+                    constexpr size_t maxHint = 1024 * 1024;
+                    const size_t average = output.size() / written + 4;
+                    if (elements.size() <= maxHint / average &&
+                        std::ranges::all_of(elements.first(written),
+                                            [shape = item.object()->shape()](Value v) {
+                                                return v.is(Tag::Object) && v.object()->shape() == shape;
+                                            }))
+                        output.reserveHint(elements.size() * average);
+                }
             }
             output += u']';
             return true;
@@ -262,8 +222,14 @@ class PlainJsonWriter {
             if (!first)
                 output += u',';
             first = false;
-            appendQuoted(output, utf16(fields[i]->key));
-            output += u':';
+            if (fields[i]->simpleJsonKey) {
+                output += u'"';
+                output += fields[i]->key;
+                output += "\":";
+            } else {
+                appendQuoted(output, utf16(fields[i]->key));
+                output += u':';
+            }
             if (!write(item, depth + 1))
                 return false;
         }
@@ -274,7 +240,7 @@ class PlainJsonWriter {
   public:
     PlainJsonWriter(Object *objectPrototype, Object *arrayPrototype)
         : objectPrototype(objectPrototype), arrayPrototype(arrayPrototype) {}
-    std::optional<JsonOutput> run(Value root) {
+    std::optional<StringBuilder> run(Value root) {
         if (!write(root, 0))
             return {};
         return std::move(output);
@@ -359,7 +325,7 @@ Value Machine::jsonBuiltin(Native n, std::span<const Value> args) {
     };
     std::vector<WriteVisit> visits;
     std::unordered_set<Object *> deepAncestors;
-    JsonOutput output;
+    StringBuilder output;
     auto newline = [&](size_t depth) {
         if (!gap.empty()) {
             output += u'\n';

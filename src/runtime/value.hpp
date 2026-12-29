@@ -570,10 +570,12 @@ struct Shape {
     uint32_t nonEnumerable = 0, nonWritable = 0, nonConfigurable = 0;
     ShapeBudget *budget = nullptr;
     bool indexed = false;
+    bool simpleJsonKey = false;
     std::vector<std::pair<unsigned, Shape *>> removed;
     Shape *withoutMask(uint32_t fields);
     std::vector<std::unique_ptr<Shape>> children;
     int find(std::string_view) const;
+    int findFlatString(const String &) const;
     bool enumerable(unsigned offset) const { return !(nonEnumerable & (UINT32_C(1) << offset)); }
     bool writable(unsigned offset) const { return !(nonWritable & (UINT32_C(1) << offset)); }
     bool configurable(unsigned offset) const { return !(nonConfigurable & (UINT32_C(1) << offset)); }

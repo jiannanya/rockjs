@@ -19,7 +19,11 @@ build/release/rockjs example.js first second
 build/release/rockjs --std example.js
 ```
 
-独立构建时，`rockjs_runtime_tests` 在栈和寄存器后端检查代理语义、宿主批量读取、内存限额与垃圾回收。用 `cmake --build --preset release --target rockjs_runtime_perf` 构建微基准，再运行 `build/release/rockjs_runtime_perf`。每个场景预热 3 次、采样 25 次，输出耗时分位数、采样期间的 GC 次数、该上下文的计费峰值及一次手动回收后的占用。计时前后校验结果，耗时不参与测试通过条件。
+独立构建时，`rockjs_runtime_tests` 在栈和寄存器后端检查代理、数组回调与自定义构造器、JSON 转义与重复键、类型数组重叠复制、宿主句柄、内存限额与垃圾回收。类型数组测试分别验证默认模式的快照语义和兼容模式的前向写入顺序。
+
+用 `cmake --build --preset release --target rockjs_runtime_perf` 构建微基准，再运行 `build/release/rockjs_runtime_perf`。每个场景预热 3 次、采样 25 次，输出耗时分位数、采样期间的 GC 次数、该上下文的计费峰值及一次手动回收后的占用。计时前后校验结果，耗时不参与测试通过条件。
+
+比较两个版本时，对两个引擎使用同一份 [runtime_perf.cpp](tests/runtime_perf.cpp)、编译选项和链接方式，交替运行多轮。监测 JSON、数组、字符串、类型数组、代理与宿主访问时分别记录各场景的数据。`host_churn` 连续从 C++ 创建和读写临时记录，全程无需脚本触发自动回收。`peak` 和 `retained` 是引擎计费字节，进程常驻内存需另行测量。
 
 `-` 从标准输入读取源码。`scriptArgs[0]` 是脚本名，其余项依次对应命令行参数。`--check` 执行解析和字节码生成。CLI 支持导入 `std` 和 `os` 原生模块，`--std` 同时把两个模块的命名空间挂到全局对象上。宿主模块提供缓冲文件和文件描述符读写、格式化输出、文件元数据、符号链接、管道、环境变量、目录操作和定时器。POSIX 平台还支持文件描述符就绪回调。`std.evalScript` 支持顶层 `await`，`std.parseExtJSON` 接受扩展 JSON 格式，`std.exit` 可指定 CLI 的退出状态。语法错误和未捕获异常使进程以非零状态退出。
 
@@ -229,6 +233,7 @@ ctx.setGCThreshold(0);
 
 - `memoryLimit` 和 `setMemoryLimit(bytes)` 以字节为单位，传入 0 取消限额。新上限低于当前计费量时，调用抛出 `rockjs::MemoryLimitExceeded` 并保留原限额。所有 Realm 和子 Worker 共用所属 Context 的同一预算。一次性入口 `runWithOptions` 和 `checkWithOptions` 各自使用独立预算。
 - `gcThreshold` 和 `setGCThreshold(bytes)` 控制下一轮自动回收。引擎按对象和后备存储的分配压力估算，以 64 字节为单位向上取整，到达阈值后在安全点回收。0 恢复自适应策略。若连续两次回收后仍保留大量字符串，自动模式会增加下一轮分配预算。增量最多为 1,024 个计费单位（约 64 KiB），且不超过剩余额度的 1/64。计费单位用于调度回收，实际分配仍受内存上限约束。新 Worker 继承创建时的阈值，之后各堆独立回收。调整阈值不会修改内存限额。
+- 在宿主仅创建或读写值的循环中，引擎也会在外层操作入口检查回收阈值。回调重入时不会在构建对象的中途回收。显式调用 `collectGarbage()` 会释放短字符串和小整数转字符串的缓存，活跃脚本和宿主句柄仍持有的值保持有效。回调内的回收请求会推迟到下一个安全点。
 - 初始化、编译或运行时预算不足会抛出宿主异常 `rockjs::MemoryLimitExceeded`，脚本里的 `try/catch` 无法拦截。扩容失败保留原缓冲区及其内容。已执行的脚本副作用会保留，宿主可释放句柄、回收或提高限额后再执行。超限不会强制在分配现场执行 GC。底层分配器失败仍走原有的 `std::bad_alloc` 或相应内建函数的脚本错误路径。
 - `memoryUsage()` 在所属线程返回[内存快照](include/rockjs/memory_usage.hpp)。`allocatedBytes` 是当前计费字节，包含待回收对象及保留的堆页。`peakAllocatedBytes` 记录预算预留的历史峰值。`memoryLimit` 是当前上限。这三个值包含 Worker。`gcCount`、`gcThreshold`、`heap` 和程序记录计数描述当前引擎实例，堆容量与 CLI `--dump` 共用统计口径。
 

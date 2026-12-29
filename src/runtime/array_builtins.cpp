@@ -1,4 +1,5 @@
 #include "runtime/object_payload.hpp"
+#include "runtime/string_builder.hpp"
 #include "vm/machine.hpp"
 #include <algorithm>
 #include <cmath>
@@ -38,7 +39,16 @@ std::pair<Value, bool> Machine::speciesArray(Value original, uint64_t len) {
 }
 void Machine::createElement(Value target, uint64_t index, Value value, bool freshArray) {
     if (freshArray && index < UINT32_MAX) {
-        element(target.object(), index, value);
+        // The intrinsic result cannot escape through a custom species.
+        // Append packed results directly, preserving any preceding holes.
+        auto *array = target.object();
+        if (index == array->elements.size() && !array->dictionary()) {
+            array->elements.push_back(heap.allocationBudget(), value,
+                                      array->length > index ? array->length : UINT32_MAX);
+            if (array->length <= index)
+                array->length = uint32_t(index + 1);
+        } else
+            element(array, index, value);
         return;
     }
     auto yes = Value::boolean(true);
@@ -89,6 +99,20 @@ Value Machine::arrayBuiltin(Native n, Value self, std::span<const Value> args) {
             uint64_t len = arrayLikeLength(source);
             if (len > maxArrayLikeLength - next)
                 error("TypeError", "concatenation exceeds maximum safe length");
+            // Species and spreadability may execute user code. Inspect
+            // each source only after both lookups, and keep the ordinary
+            // HasProperty/Get path for holes or an observable destination.
+            if (fresh && source.object()->flavor == Flavor::Array &&
+                next == result.object()->elements.size() && next + len <= UINT32_MAX &&
+                len == source.object()->elements.size() && !source.object()->indexedFields) {
+                const auto cells = source.object()->elements.view();
+                if (std::ranges::none_of(cells, [](Value v) { return v.is(Tag::Empty); })) {
+                    result.object()->elements.append(heap.allocationBudget(), cells);
+                    next += len;
+                    result.object()->length = uint32_t(next);
+                    return;
+                }
+            }
             for (uint64_t i = 0; i < len; ++i) {
                 auto key = std::to_string(i);
                 if (has(source.object(), key))
@@ -99,7 +123,8 @@ Value Machine::arrayBuiltin(Native n, Value self, std::span<const Value> args) {
         append(self);
         for (auto value : args)
             append(value);
-        set(result, "length", Value::number(next), true);
+        if (!fresh || next != result.object()->length)
+            set(result, "length", Value::number(next), true);
         return result;
     }
     case N::Push:
@@ -148,18 +173,58 @@ Value Machine::arrayBuiltin(Native n, Value self, std::span<const Value> args) {
                     v.pop_back();
                 }
             } guard{joining};
-            std::u16string s;
+            StringBuilder output;
+            // For a packed string array the exact result length is known
+            // without coercion. Avoid geometric growth of the final buffer.
+            if (n == N::Join && o->flavor == Flavor::Array && len >= 32 && len == o->elements.size() &&
+                separator.size() <= String::maxLength / (len - 1)) {
+                size_t size = (len - 1) * separator.size();
+                bool wide = std::ranges::any_of(separator, [](char16_t c) { return c > 255; });
+                for (auto item : o->elements.view()) {
+                    if (!item.is(Tag::String) || item.stringCell()->length > String::maxLength - size) {
+                        size = 0;
+                        break;
+                    }
+                    size += item.stringCell()->length;
+                    if (const auto units = item.stringCell()->flatWide(); !wide && units)
+                        wide = std::ranges::any_of(*units, [](char16_t c) { return c > 255; });
+                }
+                if (size)
+                    output.reserveHint(size, wide);
+            }
+            std::u16string scratch;
             for (uint64_t i = 0; i < len; i++) {
-                if (i)
-                    s += separator;
-                auto v = get(self, std::to_string(i));
+                if ((i & 4095) == 0)
+                    checkAgentStop();
+                if (i) {
+                    if (separator.size() == 1)
+                        output += separator.front();
+                    else
+                        output += separator;
+                }
+                // Conversions can change later elements. Do not borrow
+                // the backing array across a getter or toString call.
+                auto v = o->flavor == Flavor::Array && i < o->elements.size() ? o->elements[i]
+                                                                              : Value::empty();
+                if (v.is(Tag::Empty))
+                    v = get(self, std::to_string(i));
                 if (v.nullish())
                     continue;
                 if (n == N::ArrayLocale)
                     v = call(get(v, "toLocaleString"), v, {});
-                s += toString(v);
+                if (v.is(Tag::String)) {
+                    auto *text = v.stringCell();
+                    if (const auto bytes = text->latin1View())
+                        output += *bytes;
+                    else
+                        output += text->view(scratch);
+                } else if (v.is(Tag::Number)) {
+                    NumberTextBuffer digits;
+                    output += numberText(v.asNumber(), digits);
+                } else
+                    output += toString(v);
             }
-            return string(std::move(s));
+            return std::move(output).finish(*this);
         }
         if (n == N::Fill || n == N::Slice) {
             int first = n == N::Fill ? 1 : 0;

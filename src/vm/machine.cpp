@@ -174,8 +174,16 @@ void Machine::traceRoots(Marker &m) {
     jsonArrayCache = {};
     if (modules)
         modules->trace(m);
-    for (auto v : smallNumberStrings)
-        m.mark(v);
+    // Explicit memory pressure is a good time to release conversion
+    // caches. Ordinary collections keep frequently reused number strings.
+    if (heap.collectionRequested()) {
+        std::vector<Value>().swap(smallNumberStrings);
+        std::vector<String *>().swap(shortStrings);
+        shortStringCount = 0;
+    } else {
+        for (auto v : smallNumberStrings)
+            m.mark(v);
+    }
     m.mark(generatorProto);
     m.mark(asyncGeneratorProto);
     m.mark(generatorFnProto);

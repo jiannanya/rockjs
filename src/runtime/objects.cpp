@@ -230,7 +230,8 @@ Value Machine::getIndex(Value base, Value key, std::optional<Signal> *escape) {
             return value;
         if (object->flavor == Flavor::Proxy)
             return proxyGet(object, propertyKey(key), base, -1, key);
-        if (auto *shape = object->shape(); shapeKeys && shape && !shape->nonEnumerable) {
+        auto *shape = object->shape();
+        if (shapeKeys && shape && !shape->nonEnumerable) {
             const auto &entry = (*shapeKeys)[shapeKeysSlot(*shape)];
             if (entry.shape == shape && entry.values) {
                 const auto &keys = entry.values->values;
@@ -239,6 +240,11 @@ Value Machine::getIndex(Value base, Value key, std::optional<Signal> *escape) {
                 if (match != keys.end())
                     return object->elements[match - keys.begin()];
             }
+        }
+        if (shape) {
+            const auto slot = shape->findFlatString(*key.stringCell());
+            if (slot >= 0)
+                return object->elements[slot];
         }
     }
     if (base.nullish())
@@ -280,6 +286,15 @@ void Machine::setIndex(Value base, Value key, Value value, bool strict) {
             if (i == size && canCreateDenseIndex(o, i)) {
                 o->elements.push_back(heap.allocationBudget(), value, i < o->length ? o->length : UINT32_MAX);
                 o->length = std::max(o->length, i + 1);
+                return;
+            }
+        }
+    }
+    if (base.is(Tag::Object) && key.is(Tag::String)) {
+        if (auto *shape = base.object()->shape()) {
+            const auto slot = shape->findFlatString(*key.stringCell());
+            if (slot >= 0 && shape->writable(slot)) {
+                base.object()->elements.edit(heap.allocationBudget())[slot] = value;
                 return;
             }
         }

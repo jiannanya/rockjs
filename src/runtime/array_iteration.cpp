@@ -42,10 +42,35 @@ Value Machine::iterateArray(Native n, Value receiver, std::span<const Value> arg
             from += len;
         i = int64_t(std::clamp(from, reverse ? -1. : 0., double(reverse ? len - 1 : len)));
     }
+    // Strict numeric comparisons cannot call script. Scan the packed
+    // prefix directly, stopping at the first observable prototype lookup.
+    if (search && object->flavor == Flavor::Array && callback.is(Tag::Number) &&
+        !std::isnan(callback.asNumber())) {
+        const double wanted = callback.asNumber();
+        const auto values = object->elements.view();
+        const auto end = std::min<uint64_t>(values.size(), len);
+        for (; uint64_t(i) < end; i += reverse ? -1 : 1) {
+            if ((i & 4095) == 0)
+                checkAgentStop();
+            const auto item = values[i];
+            if (item.is(Tag::Empty))
+                break;
+            if (item.is(Tag::Number) && item.asNumber() == wanted)
+                return n == N::ArrayIncludes ? Value::boolean(true) : Value::number(i);
+        }
+    }
     Value result = reduce ? thisArg : Value{};
     bool started = args.size() > 1, fresh = false;
     if (n == N::Map || n == N::Filter)
         std::tie(result, fresh) = speciesArray(self, n == N::Map ? len : 0);
+    // Species lookup may have changed the source. Only borrow a complete
+    // numeric array when the destination is fresh and no script runs.
+    if ((fresh || reduce) && object->flavor == Flavor::Array && len >= 32 &&
+        object->elements.size() == uint64_t(len) && !object->indexedFields &&
+        object->elements[0].is(Tag::Number)) {
+        if (auto value = transformPacked(n, object->elements.view(), callback, result, started))
+            return *value;
+    }
     uint64_t produced = 0;
     for (; i >= 0 && i < len; i += reverse ? -1 : 1) {
         Value v;

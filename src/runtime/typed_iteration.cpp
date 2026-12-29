@@ -14,9 +14,9 @@ struct Machine::ElementCallback : ElementExpression {
     Value *target = nullptr;
     Tag output = Tag::Empty;
 
-    bool prepare(Machine &vm, Value callback, Tag elementType, bool reduce, Value seed,
-                 bool hasSeed, bool allowStore) {
-        const auto *code = vm.specializableBody(callback);
+    bool prepare(Machine &vm, Value callback, Tag elementType, bool reduce, Value seed, bool hasSeed,
+                 bool allowStore, const Code *checked = nullptr) {
+        const auto *code = checked ? checked : vm.specializableBody(callback);
         if (!code || !compile(*code, reduce, allowStore))
             return false;
 
@@ -109,6 +109,53 @@ struct Machine::ElementCallback : ElementExpression {
         return true;
     }
 };
+
+std::optional<Value> Machine::transformPacked(Native op, std::span<const Value> items, Value callback,
+                                              Value result, bool started) {
+    const bool reduce = op == Native::Reduce || op == Native::ReduceRight;
+    const auto count = uint32_t(items.size());
+    const Code *checked = nullptr;
+    if (hasNativeStackLimit()) {
+        if (callback.object()->flavor != Flavor::Function || !usesCurrentRealm(callback.object()))
+            return {};
+        // With an embedding stack budget, only consider already compiled
+        // callbacks. A verified primitive expression has no nested calls.
+        checked = &scriptBody(callback.object());
+        if (checked->deferred != Code::Deferred::None)
+            return {};
+        checkNativeStack();
+    }
+    ElementCallback expression;
+    if (!expression.prepare(*this, callback, Tag::Number, reduce, result, started, false, checked))
+        return {};
+    for (auto item : items)
+        if (!item.is(Tag::Number))
+            return {};
+
+    // All inputs are now primitive. No getter, conversion hook or user
+    // species can observe a partly constructed result or mutate the source.
+    if (reduce) {
+        for (uint32_t n = 0; n < count; ++n) {
+            checkAgentStop();
+            const uint32_t i = op == Native::ReduceRight ? count - n - 1 : n;
+            result = !n && !started ? items[i] : expression.apply(*this, result, items[i], i);
+        }
+    } else if (op == Native::Map) {
+        result.object()->elements.initialize(heap.allocationBudget(), count, [&](size_t i) {
+            checkAgentStop();
+            return expression.apply(*this, {}, items[i], uint32_t(i));
+        });
+    } else {
+        auto *out = result.object();
+        for (uint32_t i = 0; i < count; ++i) {
+            checkAgentStop();
+            if (truth(expression.apply(*this, {}, items[i], i)))
+                out->elements.push_back(heap.allocationBudget(), items[i], count);
+        }
+        out->length = uint32_t(out->elements.size());
+    }
+    return result;
+}
 
 bool Machine::mapCollectedElements(const TypedView &destination, Value callback,
                                    std::span<const Value> elements) {

@@ -347,6 +347,10 @@ Value Machine::sortArray(Value self, Value compare, bool copy) {
     self = obj(toObject(self));
     double size = number(get(self, "length"));
     uint64_t len = std::isnan(size) ? 0 : uint64_t(std::clamp(size, 0., 9007199254740991.));
+    // Sorting in place needs no indexed access for zero or one item.
+    // A copy still has to read the item, as does QuickJS compatibility.
+    if (!copy && len <= 1 && !program.quickJSCompatibility)
+        return self;
     if (copy && len > UINT32_MAX)
         error("RangeError", "invalid array length");
     auto *target = self.object();

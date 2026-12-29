@@ -23,6 +23,24 @@ int Shape::find(std::string_view name) const {
             return int(s->size - 1);
     return -1;
 }
+// A computed string key can often be compared without allocating a UTF-8
+// string or flattening a rope. All misses retain the ordinary lookup path.
+int Shape::findFlatString(const String &name) const {
+    if (name.length > 128)
+        return -1;
+    if (const auto units = name.flatWide()) {
+        char bytes[128];
+        for (size_t i = 0; i < units->size(); ++i) {
+            if ((*units)[i] >= 128)
+                return -1;
+            bytes[i] = char((*units)[i]);
+        }
+        return find({bytes, units->size()});
+    }
+    if (const auto bytes = name.asciiView())
+        return find(*bytes);
+    return -1;
+}
 Shape *Shape::extend(const std::string &name, bool enumerable, bool writable, bool configurable) {
     if (size >= maxFields || name.size() > 128 || (!name.empty() && uint8_t(name.front()) == 255))
         return nullptr;
@@ -44,6 +62,8 @@ Shape *Shape::extend(const std::string &name, bool enumerable, bool writable, bo
     s->nonConfigurable = nonConfigurable | (uint32_t(!configurable) << size);
     uint32_t index;
     s->indexed = indexed || indexOf(name, index);
+    s->simpleJsonKey = std::ranges::all_of(
+        name, [](unsigned char c) { return c >= 32 && c < 128 && c != '"' && c != '\\'; });
     children.push_back(std::move(s));
     --budget->remaining;
     return children.back().get();

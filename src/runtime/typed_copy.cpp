@@ -9,8 +9,9 @@ namespace {
 // Integer-to-integer conversion is exact in Number. Dispatch outside
 // the loop so the compiler can narrow or extend a block of elements at once.
 template <typename Source, typename Target, bool clamp = false>
-void convertWords(std::byte *dest, const std::byte *source, size_t count) {
-    for (size_t i = 0; i < count; ++i) {
+void convertWords(std::byte *dest, const std::byte *source, size_t count, bool backward = false) {
+    for (size_t n = 0; n < count; ++n) {
+        const auto i = backward ? count - 1 - n : n;
         Source value;
         std::memcpy(&value, source + i * sizeof(Source), sizeof(Source));
         Target result;
@@ -19,6 +20,29 @@ void convertWords(std::byte *dest, const std::byte *source, size_t count) {
         else
             result = Target(value);
         std::memcpy(dest + i * sizeof(Target), &result, sizeof(Target));
+    }
+}
+
+// All integer element types fit exactly in a Number. Dispatch once per
+// range so widening conversions do not repeatedly decode the source tag.
+template <class Float>
+void integerToFloat(ElementType from, std::byte *out, const std::byte *in, size_t count, bool backward) {
+    switch (from) {
+    case ElementType::I8:
+        return convertWords<int8_t, Float>(out, in, count, backward);
+    case ElementType::U8:
+    case ElementType::Clamped:
+        return convertWords<uint8_t, Float>(out, in, count, backward);
+    case ElementType::I16:
+        return convertWords<int16_t, Float>(out, in, count, backward);
+    case ElementType::U16:
+        return convertWords<uint16_t, Float>(out, in, count, backward);
+    case ElementType::I32:
+        return convertWords<int32_t, Float>(out, in, count, backward);
+    case ElementType::U32:
+        return convertWords<uint32_t, Float>(out, in, count, backward);
+    default:
+        std::abort();
     }
 }
 
@@ -106,6 +130,25 @@ void copyTypedElements(const TypedView &dest, uint32_t offset, const TypedView &
     const bool overlap = order == TypedCopyOrder::Snapshot && input.aliases(output) &&
                          start < source.offset + size_t(count) * stride &&
                          source.offset < start + size_t(count) * width;
+    // An integer-to-float store is at least as wide as its source.
+    // Starting at or above the source, backwards stores cannot clobber
+    // unread elements. Keep observable forward order and complex overlaps
+    // on the general path. Acquire pointers after detaching writable bytes.
+    if (source.type <= ElementType::U32 &&
+        (dest.type == ElementType::F32 || dest.type == ElementType::F64) && !input.shared() &&
+        !output.shared() && !input.local().external() && !output.local().external() &&
+        (!input.aliases(output) ||
+         (order == TypedCopyOrder::Snapshot && (!overlap || start >= source.offset))) &&
+        (input.aliases(output) || input.local().contiguousData())) {
+        // Editing an alias flushes its pending ranges. Use that same
+        // materialized base for reads, even after a deferred fill.
+        auto *base = output.editLocal().data();
+        auto *out = base + start;
+        const auto *in = (input.aliases(output) ? base : input.local().contiguousData()) + source.offset;
+        if (dest.type == ElementType::F32)
+            return integerToFloat<float>(source.type, out, in, count, overlap);
+        return integerToFloat<double>(source.type, out, in, count, overlap);
+    }
     // Different element widths can overwrite unread input. Take the
     // snapshot before the first store, including for shared buffer aliases.
     std::vector<double> snapshot;

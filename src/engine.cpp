@@ -222,6 +222,7 @@ struct Context::State : std::enable_shared_from_this<State>, PromiseRejectionObs
     uint32_t lastHostObjectType = 0;
     std::unique_ptr<std::unordered_set<uint32_t>> hostTypesWithNullPrototype;
     std::array<std::shared_ptr<ValueHandle::Root>, 4> primitiveRoots;
+    std::shared_ptr<ValueHandle::Root> numberRoot;
     PromiseRejectionTracker rejectionTracker;
     void observeRejection(Value promise, Value reason, bool handled) noexcept override;
     struct Operation {
@@ -386,6 +387,17 @@ Context::ValueHandle Context::State::retain(const std::shared_ptr<State> &owner,
             root = std::make_shared<ValueHandle::Root>(owner, value);
         return ValueHandle(root);
     }
+    // Host loops often consume a number before requesting the next.
+    // Reuse only an unobserved, non-traced root. Encoded NaNs that own
+    // a heap word still need an independent link in the root list.
+    if (tag == Tag::Number && !value.needsTracing()) {
+        auto &slot = owner->numberRoot;
+        if (slot.use_count() == 1)
+            slot->stored.value = value;
+        else
+            slot = std::make_shared<ValueHandle::Root>(owner, value);
+        return ValueHandle(slot);
+    }
     return ValueHandle(std::make_shared<ValueHandle::Root>(owner, value));
 }
 void Context::State::observeRejection(Value promise, Value reason, bool handled) noexcept {
@@ -513,8 +525,13 @@ void Context::State::withScriptEffects(const std::shared_ptr<State> &owner, std:
     auto &vm = *session.machine;
     try {
         vm.checkAgentStop();
-        if (!operation.nested)
+        if (!operation.nested) {
+            // The next VM instruction may never arrive in a host-only
+            // loop. At this boundary all incoming handles are still rooted.
+            if (vm.heap.due())
+                vm.collect();
             vm.installHostGlobals();
+        }
         perform(vm);
         if (!operation.nested) {
             if (drainJobs) {
@@ -549,6 +566,8 @@ Context::ValueHandle Context::State::create(std::shared_ptr<State> owner, Build 
     Operation operation(*this, callbackDepth != 0);
     auto &vm = *session.machine;
     try {
+        if (!operation.nested && vm.heap.due())
+            vm.collect();
         return retain(owner, build(vm));
     } catch (const Signal &signal) {
         vm.uncaught(signal, {});
@@ -724,10 +743,9 @@ void Context::run(const CompiledCode &code) {
 }
 void Context::collectGarbage() {
     auto &vm = *state->session.machine;
-    if (state->evaluating) {
-        vm.heap.requestCollection();
+    vm.heap.requestCollection();
+    if (state->evaluating)
         return;
-    }
     State::Operation operation(*state);
     vm.collect();
 }
@@ -1065,10 +1083,6 @@ std::vector<Context::ValueHandle> Context::ownPropertyKeys(const ValueHandle &ha
         auto value = root->stored.value;
         if (!value.is(Tag::Object))
             vm.error("TypeError", "property keys require an object");
-        // A host can enumerate many rows without executing another VM
-        // instruction. The handle roots the input at this collection point.
-        if (!owner->callbackDepth && vm.heap.due())
-            vm.collect();
         auto *object = value.object();
         if (const auto *shape = object->shape(); shape && !shape->indexed &&
             object->flavor == Flavor::Plain && !object->primitiveWrapper) {
@@ -1735,8 +1749,6 @@ std::vector<std::byte> Context::serializeValue(const ValueHandle &value) {
 }
 Context::ValueHandle Context::deserializeValue(std::span<const std::byte> bytes) {
     return state->create(state, [&](Machine &vm) {
-        if (!state->callbackDepth && vm.heap.due())
-            vm.collect();
         return readValueArchive(vm, bytes);
     });
 }
@@ -1761,8 +1773,6 @@ Context::ValueHandle Context::deserializeValue(std::span<const std::byte> bytes,
     if (format != ValueArchiveFormat::QuickJSBinaryJsonV5)
         throw Error("unknown value archive format");
     return state->create(state, [&](Machine &vm) {
-        if (!state->callbackDepth && vm.heap.due())
-            vm.collect();
         return readBinaryJson(vm, bytes);
     });
 }

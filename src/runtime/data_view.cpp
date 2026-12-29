@@ -135,10 +135,17 @@ Value Machine::dataViewBuiltin(Native n, Value self, std::span<const Value> args
     const auto &view = payload<DataViewObject>(self.object());
     if (n == N::DataViewBuffer)
         return obj(view.buffer);
-    if ((n == N::DataViewLength || n == N::DataViewOffset) && view.outOfBounds())
-        error("TypeError", "invalid DataView bounds");
-    if (n == N::DataViewLength || n == N::DataViewOffset)
-        return Value::number(n == N::DataViewLength ? view.length() : view.offset);
+    if (n == N::DataViewLength || n == N::DataViewOffset) {
+        // Use one bounds snapshot for a length-tracking view. Only the
+        // metadata getters report zero, never a read or write operation.
+        const auto length = checkedLength(view, payload<BufferObject>(view.buffer));
+        if (!length) {
+            if (program.quickJSCompatibility)
+                error("TypeError", "invalid DataView bounds");
+            return Value::number(0);
+        }
+        return Value::number(n == N::DataViewLength ? *length : view.offset);
+    }
     return dataViewAccess(n, view, args, false);
 }
 

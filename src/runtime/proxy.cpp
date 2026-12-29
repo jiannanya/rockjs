@@ -33,6 +33,57 @@ struct Machine::ProxyTrap {
         if (!method.nullish() && (!method.is(Tag::Object) || !method.object()->callable()))
             vm.error("TypeError", "proxy trap is not callable");
     }
+    // Prove that the complete trap is a read of target[key] or a call to
+    // the intrinsic Reflect.get with the original arguments. Never invoke
+    // an accessor while testing a candidate or assume a global is immutable.
+    bool forwardsRead() {
+        auto reflectGet = [&](Value fn) {
+            return fn.is(Tag::Object) && fn.object()->flavor == Flavor::Native &&
+                   fn.object()->functionIndex() == int(Native::ReflectGet) &&
+                   vm.usesCurrentRealm(fn.object());
+        };
+        auto *function = method.object();
+        if (function->flavor != Flavor::Function)
+            return reflectGet(method);
+        if (!vm.usesCurrentRealm(function))
+            return false;
+        const auto &code = scriptBody(function);
+        const auto &args = code.parameterSlots;
+        const auto &ops = code.instructions;
+        if (ops.empty() || code.needsLowering || code.async || code.generator || code.needsArguments ||
+            code.evalCode || code.escapes || code.parameterDefaults || code.restSlot >= 0 ||
+            (code.functionKind != FunctionKind::Method && code.functionKind != FunctionKind::Ordinary) ||
+            args.size() < 2 || args.size() > 3 || args[0] == args[1] ||
+            (args.size() == 3 && (args[2] == args[0] || args[2] == args[1])))
+            return false;
+        auto returns = [&](size_t pc) {
+            return pc < ops.size() && ops[pc].op == Op::Return && !ops[pc].a;
+        };
+        if (ops[0].op == Op::IndexLocals)
+            return ops[0].a == args[0] && ops[0].b == args[1] && returns(1);
+        if (ops.size() < args.size() + 3 || ops[0].op != Op::Global || ops[1].op != Op::GetMethodNamed)
+            return false;
+        for (size_t i = 0; i < args.size(); ++i)
+            if (ops[i + 2].op != Op::Load || ops[i + 2].a || ops[i + 2].b != args[i])
+                return false;
+        const auto call = ops[args.size() + 2];
+        if (call.a != int(args.size()) ||
+            (call.op != Op::TailCall && (call.op != Op::Call || !returns(args.size() + 3))))
+            return false;
+        const auto global = ops[0].a;
+        if (vm.hasDynamicGlobals) {
+            for (auto *scope = vm.functionEnvironment(function); scope; scope = scope->parent)
+                if (scope->findDynamic(vm.program.strings[global]))
+                    return false;
+            if (vm.findScriptBinding(global).env)
+                return false;
+        }
+        const auto *entry = vm.cachedGlobal(global);
+        if (!entry || entry->isAccessor() || !entry->data().is(Tag::Object))
+            return false;
+        const auto *fn = vm.ordinaryDataField(entry->data().object(), ops[1].a);
+        return fn && reflectGet(*fn);
+    }
     Value invoke(std::initializer_list<Value> args) {
         return vm.call(method, handler, {args.begin(), args.size()});
     }
@@ -94,6 +145,26 @@ Value Machine::proxyGet(Object *proxy, const std::string &key, Value receiver, i
     ProxyTrap trap(*this, proxy, "get");
     if (trap.method.nullish())
         return getFrom(trap.target.object(), key, receiver);
+    // After the handler lookup, a forwarded read of an own data slot
+    // satisfies the invariant even for fixed properties. A miss or a hole
+    // still needs the original receiver, property key and trap invocation.
+    auto *target = trap.target.object();
+    const bool record = target->flavor == Flavor::Plain && !target->primitiveWrapper && target->shape();
+    if ((record || (target->flavor == Flavor::Array && input.is(Tag::Number))) && !heap.due() &&
+        frames.size() + 1 < stackProbeDepth && trap.forwardsRead()) {
+        checkAgentStop();
+        checkNativeStack();
+        if (record) {
+            auto *shape = target->shape();
+            const int slot = atom >= 0 ? shapedOffset(shape, atom) : shape->find(key);
+            if (slot >= 0)
+                return target->elements[slot];
+        } else {
+            const auto i = uint32_t(input.asNumber());
+            if (i < target->elements.size() && !target->elements[i].is(Tag::Empty))
+                return target->elements[i];
+        }
+    }
     // Named bytecode already has a rooted literal. Computed keys may
     // supply a string directly or a canonical unsigned array index.
     Value name;

@@ -1080,6 +1080,8 @@ class Machine {
     Value typedMethod(TypedMethod, Value, std::span<const Value>);
     Value joinTypedElements(const TypedView &, uint32_t length, std::u16string_view separator);
     struct ElementCallback;
+    std::optional<Value> transformPacked(Native, std::span<const Value>, Value callback, Value result,
+                                         bool started);
     bool mapCollectedElements(const TypedView &, Value callback, std::span<const Value>);
     Value typedIteration(TypedMethod, Value, std::span<const Value>, uint32_t length);
     Value primitiveTypedCall(Native, Value receiver, std::span<const Value>);

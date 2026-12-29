@@ -134,6 +134,15 @@ template <bool extended = false> class Reader {
     size_t i = 0;
     JsonRecords *records = nullptr;
     bool compatibility, raw;
+    // Only the current parse borrows source slices. No script or collection
+    // runs while the reader constructs the graph, including reviver input.
+    struct Transition {
+        std::u16string_view spelling;
+        Shape *next = nullptr;
+    };
+    std::array<Transition, 8> transitions{};
+    std::array<String *, 16> strings{};
+    std::u16string decoded;
     char16_t peek() {
         return i < s.size() ? s[i] : 0;
     }
@@ -233,12 +242,20 @@ template <bool extended = false> class Reader {
     bool isQuoted() {
         return peek() == '"' || (extended && peek() == '\'');
     }
-    std::u16string quoted() {
+    std::u16string_view quoted() {
         if (!isQuoted())
             fail(Expected::Name);
         size_t opening = i;
         const auto delimiter = s[i++];
-        std::u16string out;
+        // Leave unescaped names and values in the input. Materialize a
+        // buffer only when backslash processing changes the spelling.
+        const auto start = i;
+        while (i < s.size() && s[i] >= 32 && s[i] != '\\') {
+            if (s[i++] == delimiter)
+                return s.substr(start, i - start - 1);
+        }
+        auto &out = decoded;
+        out.assign(s.substr(start, i - start));
         while (!take(delimiter)) {
             if (i == s.size())
                 failAt(i, "Unexpected end of JSON input", opening);
@@ -363,12 +380,36 @@ template <bool extended = false> class Reader {
                 return obj(o);
             do {
                 space();
-                auto key = propertyName();
-                space();
-                if (!take(':'))
-                    fail(Expected::Colon);
-                auto *child = fields ? fields->assign(key, records->keepFirst) : nullptr;
-                o->define(key, value(depth + 1, child));
+                auto *before = o->shape();
+                auto *slot = !fields && before && before->size < transitions.size()
+                                 ? &transitions[before->size]
+                                 : nullptr;
+                // Cache an actual shape extension, never an overwrite. The
+                // spelling includes both quotes, so prefix matches are safe.
+                if (slot && slot->next && slot->next->parent == before &&
+                    s.substr(i, slot->spelling.size()) == slot->spelling) {
+                    auto *next = slot->next;
+                    i += slot->spelling.size();
+                    space();
+                    if (!take(':'))
+                        fail(Expected::Colon);
+                    auto item = value(depth + 1, nullptr); // can replace the slot
+                    o->elements.push_back(allocations, item);
+                    o->setShape(next);
+                    o->indexedFields |= next->indexed;
+                } else {
+                    const auto first = i;
+                    auto key = propertyName();
+                    const auto spelling = s.substr(first, i - first);
+                    space();
+                    if (!take(':'))
+                        fail(Expected::Colon);
+                    auto *child = fields ? fields->assign(key, records->keepFirst) : nullptr;
+                    o->define(key, value(depth + 1, child));
+                    if (slot && o->shape() && o->shape()->parent == before &&
+                        (spelling.front() == '"' || spelling.front() == '\''))
+                        *slot = {spelling, o->shape()};
+                }
                 space();
             } while (take(',') && !trailingComma('}'));
             if (!take('}'))
@@ -473,8 +514,19 @@ template <bool extended = false> class Reader {
         }
     }
     Value readLeaf() {
-        if (isQuoted())
-            return vm.string(quoted());
+        if (isQuoted()) {
+            const auto text = quoted();
+            if (text.size() < 2 || text.size() > 64)
+                return vm.string(std::u16string(text));
+            // Status fields and labels often repeat across records. Bound
+            // the lookup cost and lifetime even for all-distinct input.
+            auto &cached = strings[(text.front() * 31 + text.back() + text.size()) % strings.size()];
+            if (cached && cached->equals(text))
+                return Value::stringReference(cached);
+            auto result = vm.string(std::u16string(text));
+            cached = result.stringCell();
+            return result;
+        }
         for (auto [spelling, v] : {std::pair<std::u16string_view, Value>{u"true", Value::boolean(true)},
                                   {u"false", Value::boolean(false)},
                                   {u"null", Value::null()}}) {
