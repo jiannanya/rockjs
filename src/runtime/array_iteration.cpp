@@ -63,11 +63,11 @@ Value Machine::iterateArray(Native n, Value receiver, std::span<const Value> arg
     bool started = args.size() > 1, fresh = false;
     if (n == N::Map || n == N::Filter)
         std::tie(result, fresh) = speciesArray(self, n == N::Map ? len : 0);
-    // Species lookup may have changed the source. Only borrow a complete
-    // numeric array when the destination is fresh and no script runs.
-    if ((fresh || reduce) && object->flavor == Flavor::Array && len >= 32 &&
-        object->elements.size() == uint64_t(len) && !object->indexedFields &&
-        object->elements[0].is(Tag::Number)) {
+    // Species lookup may have changed the source. Borrow the complete
+    // array only after that lookup, and never across arbitrary user code.
+    if ((fresh || reduce || find || n == N::Every || n == N::Some) && object->flavor == Flavor::Array &&
+        len >= 32 && object->elements.size() == uint64_t(len) && !object->indexedFields &&
+        (object->elements[0].is(Tag::Number) || object->elements[0].is(Tag::Object))) {
         if (auto value = transformPacked(n, object->elements.view(), callback, result, started))
             return *value;
     }

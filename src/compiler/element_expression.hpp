@@ -17,6 +17,6 @@ struct ElementExpression {
     std::array<Step, Capacity - FirstResult> steps;
     uint8_t inputCount = 0, stepCount = 0, result = None, store = None;
 
-    bool compile(const Code &, bool reduce, bool allowStore);
+    bool compile(const Code &, bool reduce, bool allowStore, int *field = nullptr);
 };
 } // namespace rockjs

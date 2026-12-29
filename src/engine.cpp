@@ -1045,6 +1045,13 @@ bool Context::visitDataRecords(const ValueHandle &handle, const RecordVisitor &v
     RecordLayout layout;
     const Shape *last = nullptr;
     std::vector<RecordField> fields;
+    // Keep a small, visit-local copy of repeated short labels. The
+    // visitor is free to move or modify every published string.
+    struct Label {
+        const String *source = nullptr;
+        std::string text;
+    };
+    std::array<Label, 8> labels;
     for (auto row : rows) {
         vm.checkAgentStop();
         const auto *object = row.object();
@@ -1058,9 +1065,19 @@ bool Context::visitDataRecords(const ValueHandle &handle, const RecordVisitor &v
             const auto field = object->elements[key.size - 1];
             auto &out = fields[i];
             out.name = key.key;
-            if (field.is(Tag::String))
-                out.value = encodeString(field);
-            else if (field.is(Tag::Number))
+            if (field.is(Tag::String)) {
+                auto &label = labels[i % labels.size()];
+                auto *source = field.stringCell();
+                if (label.source == source) {
+                    if (label.text.empty())
+                        label.text = encodeString(field);
+                    out.value = label.text;
+                } else {
+                    label.source = source->length <= 64 ? source : nullptr;
+                    label.text.clear();
+                    out.value = encodeString(field);
+                }
+            } else if (field.is(Tag::Number))
                 out.value = field.asNumber();
             else if (field.is(Tag::Boolean))
                 out.value = truth(field);

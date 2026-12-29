@@ -140,7 +140,8 @@ template <bool extended = false> class Reader {
         std::u16string_view spelling;
         Shape *next = nullptr;
     };
-    std::array<Transition, 8> transitions{};
+    static constexpr size_t transitionCount = 8;
+    std::array<Transition, transitionCount> transitions{};
     std::array<String *, 16> strings{};
     std::u16string decoded;
     char16_t peek() {
@@ -378,9 +379,24 @@ template <bool extended = false> class Reader {
             space();
             if (take('}'))
                 return obj(o);
+            // Collect a run of cached shape extensions before allocating
+            // storage. Flush on any miss so duplicate keys and dictionary
+            // transitions see exactly the fields parsed so far.
+            std::array<Value, transitionCount> pending;
+            Shape *layout = nullptr;
+            auto flush = [&] {
+                if (!layout)
+                    return;
+                const auto offset = o->elements.size();
+                o->elements.append(allocations,
+                                   std::span(pending).subspan(offset, layout->size - offset));
+                o->setShape(layout);
+                o->indexedFields |= layout->indexed;
+                layout = nullptr;
+            };
             do {
                 space();
-                auto *before = o->shape();
+                auto *before = layout ? layout : o->shape();
                 auto *slot = !fields && before && before->size < transitions.size()
                                  ? &transitions[before->size]
                                  : nullptr;
@@ -393,11 +409,10 @@ template <bool extended = false> class Reader {
                     space();
                     if (!take(':'))
                         fail(Expected::Colon);
-                    auto item = value(depth + 1, nullptr); // can replace the slot
-                    o->elements.push_back(allocations, item);
-                    o->setShape(next);
-                    o->indexedFields |= next->indexed;
+                    pending[before->size] = value(depth + 1, nullptr); // can replace the slot
+                    layout = next;
                 } else {
+                    flush();
                     const auto first = i;
                     auto key = propertyName();
                     const auto spelling = s.substr(first, i - first);
@@ -414,6 +429,7 @@ template <bool extended = false> class Reader {
             } while (take(',') && !trailingComma('}'));
             if (!take('}'))
                 fail(Expected::ObjectEnd);
+            flush();
             return obj(o);
         }
         if (take('[')) {

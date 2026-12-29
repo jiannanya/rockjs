@@ -97,14 +97,33 @@ template<class T, bool markInPage = false> class CellArena {
                 }
                 occupied[groups - 1] |= unavailable();
             } else {
-                visit(*this, [&](T &cell, uint64_t &word, uint64_t mask) {
-                    if (std::exchange(cell.marked, false)) {
-                        ++live;
+                // A full word is common on retained heaps. Walk its slots
+                // sequentially instead of repeatedly decoding the next bit.
+                for (size_t group = 0; group < groups; ++group) {
+                    auto &bits = occupied[group];
+                    auto sweepSlot = [&](size_t i) {
+                        auto *cell = std::launder(slot(group * 64 + i));
+                        if (std::exchange(cell->marked, false))
+                            ++live;
+                        else {
+                            std::destroy_at(cell);
+                            bits &= ~(UINT64_C(1) << i);
+                        }
+                    };
+                    if (bits == UINT64_MAX) {
+                        const auto count = std::min<size_t>(64, slotCount - group * 64);
+                        for (size_t i = 0; i < count; ++i)
+                            sweepSlot(i);
                     } else {
-                        std::destroy_at(&cell);
-                        word &= ~mask;
+                        uint64_t pending = bits;
+                        if (group + 1 == groups)
+                            pending &= ~unavailable();
+                        while (pending) {
+                            sweepSlot(std::countr_zero(pending));
+                            pending &= pending - 1;
+                        }
                     }
-                });
+                }
             }
             first = 0;
             while (first < groups && occupied[first] == UINT64_MAX)
@@ -203,10 +222,12 @@ template<class T, bool markInPage = false> class CellArena {
             available.pop_back();
         return cell;
     }
-    size_t sweep() {
+    size_t sweep(bool releaseEmpty) {
         available.clear();
         size_t live = 0;
-        bool keptEmpty = false;
+        // An automatic sweep keeps one page ready for the next allocation.
+        // A host requesting memory back should not keep idle pages per arena.
+        bool keptEmpty = releaseEmpty;
         std::erase_if(pages, [&](auto &page) {
             size_t survivors = page->sweep();
             if (!survivors && keptEmpty)

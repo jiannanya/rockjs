@@ -15,11 +15,12 @@ struct Machine::ElementCallback : ElementExpression {
     Tag output = Tag::Empty;
 
     bool prepare(Machine &vm, Value callback, Tag elementType, bool reduce, Value seed, bool hasSeed,
-                 bool allowStore, const Code *checked = nullptr) {
-        const auto *code = checked ? checked : vm.specializableBody(callback);
-        if (!code || !compile(*code, reduce, allowStore))
-            return false;
-
+                 bool allowStore) {
+        const auto *code = vm.arrayCallbackBody(callback);
+        return code && compile(*code, reduce, allowStore) &&
+               bind(vm, callback, elementType, reduce, seed, hasSeed);
+    }
+    bool bind(Machine &vm, Value callback, Tag elementType, bool reduce, Value seed, bool hasSeed) {
         // Prove that every iteration consumes only primitive inputs. Both a
         // reduction and a captured assignment must preserve their input tag.
         std::array<Tag, Capacity> types;
@@ -112,48 +113,120 @@ struct Machine::ElementCallback : ElementExpression {
 
 std::optional<Value> Machine::transformPacked(Native op, std::span<const Value> items, Value callback,
                                               Value result, bool started) {
-    const bool reduce = op == Native::Reduce || op == Native::ReduceRight;
+    using N = Native;
+    const bool reduce = op == N::Reduce || op == N::ReduceRight;
     const auto count = uint32_t(items.size());
-    const Code *checked = nullptr;
-    if (hasNativeStackLimit()) {
-        if (callback.object()->flavor != Flavor::Function || !usesCurrentRealm(callback.object()))
-            return {};
-        // With an embedding stack budget, only consider already compiled
-        // callbacks. A verified primitive expression has no nested calls.
-        checked = &scriptBody(callback.object());
-        if (checked->deferred != Code::Deferred::None)
-            return {};
-        checkNativeStack();
-    }
-    ElementCallback expression;
-    if (!expression.prepare(*this, callback, Tag::Number, reduce, result, started, false, checked))
+    const auto *code = arrayCallbackBody(callback);
+    const bool records = items.front().is(Tag::Object);
+    if (!code || (records && reduce && !started))
         return {};
-    for (auto item : items)
-        if (!item.is(Tag::Number))
-            return {};
+    ElementCallback expression;
+    int field = -1;
+    if (!expression.compile(*code, reduce, false, records ? &field : nullptr))
+        return {};
 
-    // All inputs are now primitive. No getter, conversion hook or user
-    // species can observe a partly constructed result or mutate the source.
-    if (reduce) {
+    // A record projection reads a single ordinary data slot. All loads
+    // of the element in the compiled expression must use that same key.
+    const Shape *shape = nullptr;
+    int slot = -1;
+    if (records) {
+        const auto *first = items.front().object();
+        shape = first->shape();
+        if (field < 0 || first->flavor != Flavor::Plain || !shape || shape->indexed ||
+            (slot = shape->find(program.strings[field])) < 0)
+            return {};
+    }
+    const bool project =
+        records && !reduce && !expression.stepCount && expression.result == ElementExpression::Element;
+    auto read = [&](Value item) { return records ? item.object()->elements[slot] : item; };
+    auto matches = [&](Value item) {
+        if (records) {
+            if (!item.is(Tag::Object) || item.object()->flavor != Flavor::Plain ||
+                item.object()->primitiveWrapper || item.object()->shape() != shape)
+                return false;
+            if (project)
+                return true;
+            item = read(item);
+        }
+        return item.is(Tag::Number);
+    };
+    if (!project && !expression.bind(*this, callback, Tag::Number, reduce, result, started))
+        return {};
+    auto apply = [&](Value accumulator, uint32_t i) {
+        const auto value = read(items[i]);
+        return project ? value : expression.apply(*this, accumulator, value, i);
+    };
+
+    if (!reduce && op != N::Map && op != N::Filter) {
+        // Inspect only the visited prefix. A miss may retry the generic
+        // callback because the preceding operations have no side effects.
+        const bool reverse = op == N::FindLast || op == N::FindLastIndex;
+        const bool index = op == N::FindIndex || op == N::FindLastIndex;
         for (uint32_t n = 0; n < count; ++n) {
             checkAgentStop();
-            const uint32_t i = op == Native::ReduceRight ? count - n - 1 : n;
-            result = !n && !started ? items[i] : expression.apply(*this, result, items[i], i);
+            const uint32_t i = reverse ? count - n - 1 : n;
+            if (!matches(items[i]))
+                return {};
+            const bool matched = truth(apply({}, i));
+            if (op == N::Every) {
+                if (!matched)
+                    return Value::boolean(false);
+            } else if (matched) {
+                if (op == N::Some)
+                    return Value::boolean(true);
+                return index ? Value::number(i) : items[i];
+            }
         }
-    } else if (op == Native::Map) {
-        result.object()->elements.initialize(heap.allocationBudget(), count, [&](size_t i) {
-            checkAgentStop();
-            return expression.apply(*this, {}, items[i], uint32_t(i));
-        });
-    } else {
-        auto *out = result.object();
-        for (uint32_t i = 0; i < count; ++i) {
-            checkAgentStop();
-            if (truth(expression.apply(*this, {}, items[i], i)))
-                out->elements.push_back(heap.allocationBudget(), items[i], count);
-        }
-        out->length = uint32_t(out->elements.size());
+        if (op == N::Some || op == N::Every)
+            return Value::boolean(op == N::Every);
+        return index ? Value::number(-1) : Value{};
     }
+
+    // Validate before writing. A fallback must not observe any partially
+    // initialized output, even when coercion changes the rest of the array.
+    if (!std::ranges::all_of(items, matches))
+        return {};
+    auto transform = [&](auto evaluate) {
+        if (reduce) {
+            for (uint32_t n = 0; n < count; ++n) {
+                checkAgentStop();
+                const uint32_t i = op == N::ReduceRight ? count - n - 1 : n;
+                result = !n && !started ? items[i] : evaluate(result, i);
+            }
+        } else if (op == N::Map) {
+            result.object()->elements.initialize(heap.allocationBudget(), count, [&](size_t i) {
+                checkAgentStop();
+                return evaluate({}, uint32_t(i));
+            });
+        } else {
+            auto *out = result.object();
+            for (uint32_t i = 0; i < count; ++i) {
+                checkAgentStop();
+                if (truth(evaluate({}, i)))
+                    out->elements.push_back(heap.allocationBudget(), items[i], count);
+            }
+            out->length = uint32_t(out->elements.size());
+        }
+    };
+    // Resolve simple binary inputs once, outside the hot loop. Use the
+    // same arithmetic as the expression evaluator (including NaN payloads).
+    if (expression.stepCount == 1) {
+        const auto [operation, left, right] = expression.steps[0];
+        if (reduce && left == ElementExpression::Accumulator && right == ElementExpression::Element) {
+            transform([&](Value accumulator, uint32_t i) {
+                return ElementCallback::binary(*this, operation, accumulator, read(items[i]));
+            });
+            return result;
+        }
+        if (!reduce && left == ElementExpression::Element && right >= ElementExpression::FirstInput) {
+            const Value constant = expression.values[right];
+            transform([&](Value, uint32_t i) {
+                return ElementCallback::binary(*this, operation, read(items[i]), constant);
+            });
+            return result;
+        }
+    }
+    transform(apply);
     return result;
 }
 

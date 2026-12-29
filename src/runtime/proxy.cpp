@@ -21,17 +21,56 @@ struct Machine::ProxyTrap {
     } scope;
     Machine &vm;
     Value target, handler, method;
-    ProxyTrap(Machine &vm, Object *proxy, const char *name) : scope(vm.protectedDepth), vm(vm) {
+    ProxyTrap(Machine &vm, Object *proxy, std::string_view name) : scope(vm.protectedDepth), vm(vm) {
         vm.checkNativeStack();
         const auto &slots = payload<ProxyObject>(proxy);
         target = slots.target;
         handler = slots.handler;
         if (!handler.is(Tag::Object))
             vm.error("TypeError", "revoked proxy");
-        const auto *slot = handler.object()->shape() ? handler.object()->readShapedField(name) : nullptr;
-        method = slot ? *slot : vm.get(handler, name);
+        // Most handlers have just one trap. Read its current value
+        // without hashing the name, even when the function has changed.
+        auto *object = handler.object();
+        const auto *shape = object->shape();
+        if (shape && shape->size && shape->key == name)
+            method = object->elements[shape->size - 1];
+        else {
+            const auto *slot = shape ? object->readShapedField(name) : nullptr;
+            method = slot ? *slot : vm.get(handler, std::string(name));
+        }
         if (!method.nullish() && (!method.is(Tag::Object) || !method.object()->callable()))
             vm.error("TypeError", "proxy trap is not callable");
+    }
+    template <size_t required> const Code *simpleTrap() const {
+        auto *function = method.object();
+        if (function->flavor != Flavor::Function || !vm.usesCurrentRealm(function))
+            return nullptr;
+        const auto &code = scriptBody(function);
+        const auto &args = code.parameterSlots;
+        if (code.instructions.empty() || code.needsLowering || code.async || code.generator ||
+            code.needsArguments || code.evalCode || code.escapes || code.parameterDefaults ||
+            code.restSlot >= 0 ||
+            (code.functionKind != FunctionKind::Method && code.functionKind != FunctionKind::Ordinary) ||
+            args.size() < required || args.size() > required + 1)
+            return nullptr;
+        if (args[0] == args[1] || (args.size() >= 3 && (args[2] == args[0] || args[2] == args[1])))
+            return nullptr;
+        if constexpr (required == 3) {
+            if (args.size() == 4 && (args[3] == args[0] || args[3] == args[1] || args[3] == args[2]))
+                return nullptr;
+        }
+        return &code;
+    }
+    bool forwardsWrite() const {
+        const auto *code = simpleTrap<3>();
+        if (!code || code->instructions.size() < 6)
+            return false;
+        const auto &ops = code->instructions;
+        for (int i = 0; i < 3; ++i)
+            if (ops[i].op != Op::Load || ops[i].a || ops[i].b != code->parameterSlots[i])
+                return false;
+        return ops[3].op == Op::SetDrop && ops[4].op == Op::Boolean && ops[4].a == 1 &&
+               ops[5].op == Op::Return && !ops[5].a;
     }
     // Prove that the complete trap is a read of target[key] or a call to
     // the intrinsic Reflect.get with the original arguments. Never invoke
@@ -45,17 +84,11 @@ struct Machine::ProxyTrap {
         auto *function = method.object();
         if (function->flavor != Flavor::Function)
             return reflectGet(method);
-        if (!vm.usesCurrentRealm(function))
+        const auto *code = simpleTrap<2>();
+        if (!code)
             return false;
-        const auto &code = scriptBody(function);
-        const auto &args = code.parameterSlots;
-        const auto &ops = code.instructions;
-        if (ops.empty() || code.needsLowering || code.async || code.generator || code.needsArguments ||
-            code.evalCode || code.escapes || code.parameterDefaults || code.restSlot >= 0 ||
-            (code.functionKind != FunctionKind::Method && code.functionKind != FunctionKind::Ordinary) ||
-            args.size() < 2 || args.size() > 3 || args[0] == args[1] ||
-            (args.size() == 3 && (args[2] == args[0] || args[2] == args[1])))
-            return false;
+        const auto &args = code->parameterSlots;
+        const auto &ops = code->instructions;
         auto returns = [&](size_t pc) {
             return pc < ops.size() && ops[pc].op == Op::Return && !ops[pc].a;
         };
@@ -200,6 +233,29 @@ bool Machine::proxySet(Object *proxy, const std::string &key, Value value, Value
     ProxyTrap trap(*this, proxy, "set");
     if (trap.method.nullish())
         return setFrom(trap.target.object(), key, value, receiver, throwOnReject);
+    // Only t[k] = v; return true, on an existing writable own slot.
+    // Neither assignment nor the invariant check can invoke user code.
+    auto *target = trap.target.object();
+    const bool record = target->flavor == Flavor::Plain && !target->primitiveWrapper && target->shape();
+    if ((record ||
+         (target->flavor == Flavor::Array && !target->indexedFields && !target->dictionary())) &&
+        !heap.due() && frames.size() + 1 < stackProbeDepth && trap.forwardsWrite()) {
+        checkAgentStop();
+        checkNativeStack();
+        if (record) {
+            if (auto *field = target->shapedField(key, true)) {
+                *field = value;
+                return true;
+            }
+        } else {
+            uint32_t index;
+            if (indexOf(key, index) && index < target->elements.size() &&
+                !target->elements[index].is(Tag::Empty)) {
+                target->elements.edit(heap.allocationBudget())[index] = value;
+                return true;
+            }
+        }
+    }
     if (!truth(trap.invoke({trap.target, keyValue(key), value, receiver})))
         return false;
     if (!needsValueCheck(trap.target.object()))

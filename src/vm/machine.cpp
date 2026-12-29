@@ -92,6 +92,21 @@ const Code *Machine::specializableBody(Value value) {
         compileScriptBody(value.object());
     return &code;
 }
+const Code *Machine::arrayCallbackBody(Value callback) {
+    if (!hasNativeStackLimit())
+        return specializableBody(callback);
+    // With an embedding stack budget, only inspect an already compiled
+    // function. Callers must prove that evaluation cannot invoke script.
+    if (!callback.is(Tag::Object) || callback.object()->flavor != Flavor::Function ||
+        !usesCurrentRealm(callback.object()) || frames.size() >= stackProbeDepth ||
+        protectedDepth >= int(stackProbeDepth))
+        return nullptr;
+    const auto &body = scriptBody(callback.object());
+    if (body.deferred != Code::Deferred::None)
+        return nullptr;
+    checkNativeStack();
+    return &body;
+}
 void Machine::synchronizeAtomCaches() {
     literals.resize(program.strings.size(), Value::empty());
     globalCache.resize(program.strings.size());

@@ -76,6 +76,12 @@ int main() {
     script("proxy_index", setup, "sum(direct)", 140000);
     script("proxy_computed", setup, "read(proxy,'amount')", 140000);
     script("proxy_set", setup, "write(writer)", 19999);
+    script("proxy_set_array", R"(
+        const a = Array.from({length: 5000},(_, i)=>i);
+        const p = new Proxy(a,{set(t,k,v,r){t[k]=v;return true}});
+        function fill(){for(let i=0;i<5000;i++) p[i]=i+1;return a[0]+a[4999]}
+    )",
+           "fill()", 5001);
     script("proxy_array", R"(
         const a = new Proxy(Array.from({length:5000},(_,i)=>i),{get(t,k,r){return Reflect.get(t,k,r)}});
         function sum(){let n=0;for(let i=0;i<5000;i++) n+=a[i];return n}
@@ -132,6 +138,61 @@ int main() {
     script("array_transform", data, "transform()", 50000000);
     script("array_concat", data, "combine()", 29999);
     script("array_search", data, "search()", 994950);
+    script("array_edit", R"(
+        const original=Array.from({length:10000},(_,i)=>i);
+        function edit() {
+            const a=original.slice();
+            a.unshift(-1,-2);
+            const first=a.shift();
+            const removed=a.splice(11,4,3,4,5);
+            a.copyWithin(2000,1000,7000);
+            a.reverse();
+            return first+a.length+removed[3]+a[0]+a[7999];
+        }
+    )",
+           "edit()", 21011);
+    script("array_copy", R"(
+        const original=Array.from({length:10000},(_,i)=>i);
+        function copy() {
+            const a=original.toReversed().with(-1,8).toSpliced(100,2,10,20,30);
+            return a.length+a[0]+a[102]+a[10000]+original[9999];
+        }
+    )",
+           "copy()", 30037);
+    script("array_trim", R"(
+        let cache;
+        function trim() {
+            cache=new Array(65536).fill(9);
+            cache.length=8;
+            return cache.length+cache[7];
+        }
+    )",
+           "trim()", 17);
+    script("record_transform", R"(
+        const rows=Array.from({length:10000},(_,i)=>({id:i, active:!!(i%2),value:i*2}));
+        function select() {
+            return rows.filter(r=>r.active).map(r=>r.value).reduce((a,b)=>a+b,0);
+        }
+    )",
+           "select()", 50000000);
+    script("record_reduce", R"(
+        const rows=Array.from({length:10000},(_,i)=>({id:i,score:i*2}));
+        function total() {return rows.reduce((a,r)=>a+r.score,0)}
+    )",
+           "total()", 99990000);
+    script("array_predicates", R"(
+        const items=Array.from({length:10000},(_,i)=>i);
+        function count() {
+            return items.findIndex(x=>x===9999)+items.findLastIndex(x=>x===0)+
+                items.some(x=>x>10000)+items.every(x=>x>=0);
+        }
+    )",
+           "count()", 10000);
+    script("array_sort", R"(
+        const items=Array.from({length:10000},(_,i)=>(i*137)%10000);
+        function sort() {const out=items.toSorted((a,b)=>a-b);return out[42]+out[9999]}
+    )",
+           "sort()", 10041);
     script("typed_copy", R"(
         const numbers=new Uint32Array(65536), view=new Float64Array(numbers.length);
         numbers[65535]=1234;

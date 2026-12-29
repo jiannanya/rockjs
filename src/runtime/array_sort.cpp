@@ -229,7 +229,8 @@ void Machine::sortValues(std::vector<Value> &values, Value compare) {
         sortStrings(values);
         return;
     }
-    if (const auto *code = values.size() >= minimumComparatorSize ? specializableBody(compare) : nullptr) {
+    if (const auto *code =
+            values.size() >= minimumComparatorSize ? arrayCallbackBody(compare) : nullptr) {
         if (auto comparison = numericComparison(values, *code)) {
             sortNumbers(values, *comparison);
             return;
@@ -354,17 +355,20 @@ Value Machine::sortArray(Value self, Value compare, bool copy) {
     if (copy && len > UINT32_MAX)
         error("RangeError", "invalid array length");
     auto *target = self.object();
-    if (!copy && target->flavor == Flavor::Array && !target->indexedFields && target->elements.size() == len) {
+    if (target->flavor == Flavor::Array && !target->indexedFields && target->elements.size() == len) {
         const auto items = target->elements.view();
         if (compare.is(Tag::Undefined) && stringsOnly(items)) {
-            sortStrings(target->elements.edit(heap.allocationBudget()));
-            return self;
+            auto result = copy ? array(items) : self;
+            sortStrings(result.object()->elements.edit(heap.allocationBudget()));
+            return result;
         }
-        if (!stopAgent) {
-            if (const auto *code = items.size() >= minimumComparatorSize ? specializableBody(compare) : nullptr) {
+        if (!stopAgent || copy) {
+            if (const auto *code =
+                    items.size() >= minimumComparatorSize ? arrayCallbackBody(compare) : nullptr) {
                 if (auto comparison = numericComparison(items, *code)) {
-                    sortNumbers(target->elements.edit(heap.allocationBudget()), *comparison);
-                    return self;
+                    auto result = copy ? array(items) : self;
+                    sortNumbers(result.object()->elements.edit(heap.allocationBudget()), *comparison);
+                    return result;
                 }
             }
         }

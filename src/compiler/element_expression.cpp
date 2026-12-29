@@ -1,7 +1,7 @@
 #include "compiler/element_expression.hpp"
 
 namespace rockjs {
-bool ElementExpression::compile(const Code &code, bool reduce, bool allowStore) {
+bool ElementExpression::compile(const Code &code, bool reduce, bool allowStore, int *field) {
     if (code.functionKind != FunctionKind::Ordinary || code.generator || code.async || code.evalCode ||
         code.parameterDefaults || code.restSlot >= 0 || code.needsArguments || code.escapes ||
         code.instructions.empty() || code.instructions.size() > 12)
@@ -15,6 +15,12 @@ bool ElementExpression::compile(const Code &code, bool reduce, bool allowStore) 
                 return position <= Index ? uint8_t(position) : None;
             }
         return None;
+    };
+    // In projection mode Element denotes the selected field, never
+    // the row itself. Reject expressions that also consume the whole row.
+    auto direct = [&](int slot) -> uint8_t {
+        const auto arg = parameter(slot);
+        return field && arg == Element ? None : arg;
     };
     auto input = [&](int depth, int slot) -> uint8_t {
         for (uint8_t i = 0; i < inputCount; ++i)
@@ -46,8 +52,14 @@ bool ElementExpression::compile(const Code &code, bool reduce, bool allowStore) 
     for (size_t pc = 0; pc < ops.size(); ++pc) {
         const auto &ins = ops[pc];
         switch (ins.op) {
+        case Op::LocalGetNamed:
+            if (!field || parameter(ins.b) != Element || (*field >= 0 && *field != ins.a) ||
+                !push(Element))
+                return false;
+            *field = ins.a;
+            break;
         case Op::Load:
-            if (ins.a < 0 || !push(ins.a ? input(ins.a, ins.b) : parameter(ins.b)))
+            if (ins.a < 0 || !push(ins.a ? input(ins.a, ins.b) : direct(ins.b)))
                 return false;
             break;
         case Op::Number:
@@ -56,7 +68,7 @@ bool ElementExpression::compile(const Code &code, bool reduce, bool allowStore) 
             break;
         case Op::BinaryLocal:
         case Op::BinaryConstant:
-            if (!push(ins.op == Op::BinaryLocal ? parameter(ins.b) : input(0, ins.b)) ||
+            if (!push(ins.op == Op::BinaryLocal ? direct(ins.b) : input(0, ins.b)) ||
                 !combine(Operator(ins.a)))
                 return false;
             break;

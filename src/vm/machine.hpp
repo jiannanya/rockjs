@@ -731,6 +731,7 @@ class Machine {
     Value closure(int, Env *);
     void compileScriptBody(Object *);
     const Code *specializableBody(Value);
+    const Code *arrayCallbackBody(Value);
     // Lowering a cold callee can append loops, invalidating a caller's
     // plan. Retry in ordinary bytecode before reading the plan again.
     template <typename Plan>

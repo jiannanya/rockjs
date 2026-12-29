@@ -90,8 +90,28 @@ void Marker::drain() {
         range = range.subspan(batch.size());
         if (range.empty())
             valueRanges.pop_back();
-        for (auto value : batch)
-            mark(value);
+        // Pick a traversal order per batch. Primitive runs need just
+        // the reference-tag test. Both paths accept mixed values.
+        if (!batch.front().is(Tag::Object)) {
+            for (auto value : batch)
+                mark(value);
+            continue;
+        }
+        // Trace direct children in storage order. Their outgoing edges
+        // still use the work lists, bounding both stack and queue growth.
+        for (auto value : batch) {
+            if (!value.is(Tag::Object)) {
+                mark(value);
+                continue;
+            }
+            auto *cell = value.cell();
+            if (cell->marked)
+                continue;
+            cell->marked = true;
+            if (ephemerons) [[unlikely]]
+                markEphemeronValues(cell);
+            cell->trace(*this);
+        }
     }
 }
 Heap::Heap() {
@@ -315,14 +335,18 @@ DetailedMatchArray *Heap::makeDetailedMatchArray(Object *prototype, Value input,
     return result;
 }
 void Heap::sweep() {
-    size_t liveStrings = strings.sweep();
-    size_t liveIntegers = integerWords.sweep() + integerFourLimbs.sweep() + integerNineLimbs.sweep() + integers.sweep();
-    size_t arenaObjects = objects.sweep() + views.sweep() + regexpMatches.sweep() + detailedRegExpMatches.sweep();
-    size_t liveRegexps = regexps.sweep();
-    size_t liveFunctions = functions.sweep();
-    size_t liveDates = dates.sweep();
-    size_t liveSymbols = symbols.sweep();
-    size_t liveSmallEnvironments = pairedEnvironments.sweep() + fourSlotEnvironments.sweep();
+    const bool releaseEmpty = budget.collectionRequested();
+    size_t liveStrings = strings.sweep(releaseEmpty);
+    size_t liveIntegers = integerWords.sweep(releaseEmpty) + integerFourLimbs.sweep(releaseEmpty) +
+                          integerNineLimbs.sweep(releaseEmpty) + integers.sweep(releaseEmpty);
+    size_t arenaObjects = objects.sweep(releaseEmpty) + views.sweep(releaseEmpty) +
+                          regexpMatches.sweep(releaseEmpty) + detailedRegExpMatches.sweep(releaseEmpty);
+    size_t liveRegexps = regexps.sweep(releaseEmpty);
+    size_t liveFunctions = functions.sweep(releaseEmpty);
+    size_t liveDates = dates.sweep(releaseEmpty);
+    size_t liveSymbols = symbols.sweep(releaseEmpty);
+    size_t liveSmallEnvironments =
+        pairedEnvironments.sweep(releaseEmpty) + fourSlotEnvironments.sweep(releaseEmpty);
     if (auto *account = budget.account()) [[unlikely]] {
         size_t kept = 0, reclaimed = 0;
         for (size_t i = 0; i < cells.size(); ++i) {

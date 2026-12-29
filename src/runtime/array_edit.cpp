@@ -1,6 +1,7 @@
 #include "vm/machine.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace rockjs {
 Value Machine::editArray(Native n, Value receiver, std::span<const Value> args) {
@@ -35,10 +36,47 @@ Value Machine::editArray(Native n, Value receiver, std::span<const Value> args) 
         if (size > maxLength)
             error("TypeError", "length exceeds maximum safe integer");
     };
+    auto &elements = object->elements;
+    auto &budget = heap.allocationBudget();
+    // Coercions and species lookup may change the array. Check immediately
+    // before taking a view. Every source slot must be an own data property.
+    auto packed = [&](size_t first = 0, size_t count = std::dynamic_extent) {
+        return object->flavor == Flavor::Array && object->length == len &&
+               elements.size() == size_t(len) && !object->indexedFields &&
+               std::ranges::none_of(elements.view().subspan(first, count),
+                                    [](Value v) { return v.is(Tag::Empty); });
+    };
+    auto editable = [&](int64_t next, size_t first = 0, size_t count = std::dynamic_extent) {
+        return next <= UINT32_MAX && !object->dictionary() && (next <= len || canAppendDense(object)) &&
+               packed(first, count);
+    };
+    // Positions below length already exist. Growing into new positions
+    // additionally requires a writable length and a clean prototype chain.
+    auto replace = [&](size_t at, size_t erased, std::span<const Value> values) {
+        const auto size = elements.size();
+        checkAgentStop();
+        const auto next = size - erased + values.size();
+        if (next > size)
+            elements.resize(budget, next);
+        auto data = elements.edit(budget);
+        if (erased != values.size() && at + erased < size)
+            std::memmove(data.data() + at + values.size(), data.data() + at + erased,
+                         (size - at - erased) * sizeof(Value));
+        if (!values.empty())
+            std::copy(values.begin(), values.end(), data.begin() + at);
+        if (next < size)
+            elements.resize(budget, next);
+        object->length = uint32_t(next);
+    };
     if (n == N::Shift) {
         if (!len) {
             resize(0);
             return {};
+        }
+        if (editable(len - 1)) {
+            Value first = elements[0];
+            replace(0, 1, {});
+            return first;
         }
         Value first = read(0);
         for (int64_t i = 1; i < len; ++i)
@@ -50,6 +88,10 @@ Value Machine::editArray(Native n, Value receiver, std::span<const Value> args) 
     if (n == N::Unshift) {
         int64_t count = args.size();
         checkSize(len + count);
+        if (count && editable(len + count)) {
+            replace(0, 0, args);
+            return Value::number(len + count);
+        }
         if (count) {
             for (int64_t i = len; i > 0; --i)
                 transfer(i - 1, i - 1 + count);
@@ -60,6 +102,10 @@ Value Machine::editArray(Native n, Value receiver, std::span<const Value> args) 
         return Value::number(len + count);
     }
     if (n == N::Reverse) {
+        if (len > 1 && editable(len)) {
+            std::ranges::reverse(elements.edit(budget));
+            return self;
+        }
         for (int64_t lo = 0; lo < len / 2; ++lo) {
             int64_t hi = len - lo - 1;
             bool lower = present(lo);
@@ -81,6 +127,11 @@ Value Machine::editArray(Native n, Value receiver, std::span<const Value> args) 
         int64_t to = relative(arg(0)), from = relative(arg(1));
         int64_t end = arg(2).is(Tag::Undefined) ? len : relative(arg(2));
         int64_t count = std::min(end - from, len - to);
+        if (count > 0 && editable(len, to, count) && packed(from, count)) {
+            auto data = elements.edit(budget);
+            std::memmove(data.data() + to, data.data() + from, size_t(count) * sizeof(Value));
+            return self;
+        }
         if (from < to && to < from + count) {
             for (int64_t j = count; j > 0; --j)
                 transfer(from + j - 1, to + j - 1);
@@ -103,6 +154,14 @@ Value Machine::editArray(Native n, Value receiver, std::span<const Value> args) 
     }
     if (n == N::Splice) {
         auto [removed, fresh] = speciesArray(self, deleted);
+        if (fresh && (inserted || deleted) &&
+            editable(len - deleted + inserted, start,
+                     deleted == inserted ? size_t(deleted) : std::dynamic_extent)) {
+            const auto slice = elements.view().subspan(size_t(start), size_t(deleted));
+            removed.object()->elements.assign(budget, slice.begin(), slice.end());
+            replace(size_t(start), size_t(deleted), args.last(size_t(inserted)));
+            return removed;
+        }
         for (int64_t i = 0; i < deleted; ++i)
             if (present(start + i))
                 createElement(removed, i, read(start + i), fresh);
@@ -133,6 +192,23 @@ Value Machine::editArray(Native n, Value receiver, std::span<const Value> args) 
     if (size > UINT32_MAX)
         error("RangeError", "invalid array length");
     Value result = array();
+    if (packed()) {
+        auto &out = result.object()->elements;
+        const auto items = elements.view();
+        if (n == N::ToReversed)
+            out.assign(budget, items.rbegin(), items.rend());
+        else if (n == N::ArrayWith) {
+            out.assign(budget, items.begin(), items.end());
+            out.edit(budget)[start] = arg(1);
+        } else {
+            out.reserve(budget, size_t(size));
+            out.append(budget, items.first(size_t(start)));
+            out.append(budget, args.last(size_t(inserted)));
+            out.append(budget, items.subspan(size_t(start + deleted)));
+        }
+        result.object()->length = uint32_t(size);
+        return result;
+    }
     for (int64_t i = 0; i < size; ++i) {
         Value value;
         if (n == N::ToReversed)

@@ -25,6 +25,10 @@ build/release/rockjs --std example.js
 
 比较两个版本时，对两个引擎使用同一份 [runtime_perf.cpp](tests/runtime_perf.cpp)、编译选项和链接方式，交替运行多轮。监测 JSON、数组、字符串、类型数组、代理与宿主访问时分别记录各场景的数据。`host_churn` 连续从 C++ 创建和读写临时记录，全程无需脚本触发自动回收。`peak` 和 `retained` 是引擎计费字节，进程常驻内存需另行测量。
 
+`proxy_set` 和 `proxy_set_array` 测量代理直接转发已有字段和数组下标写入的耗时。`array_edit`、`array_copy` 和 `array_trim` 分别覆盖密集数组的原地编辑、复制与大幅缩短。缩短数组时，引擎会尝试释放闲置容量。自动回收可为每类对象保留一个空闲页，显式调用 `collectGarbage()` 时会释放这些空闲页。
+
+`record_transform`、`record_reduce` 和 `array_predicates` 覆盖普通记录的单字段读取、数值归约和短路查找。只有能确认回调没有可观察副作用时才直接读取字段。遇到访问器、代理或需要调用用户代码的类型转换时，引擎按常规方式执行回调。`records` 测量宿主逐行访问，重复短字符串的 UTF-8 编码结果只在本次访问期间复用，宿主可移动或改写收到的字符串。
+
 `-` 从标准输入读取源码。`scriptArgs[0]` 是脚本名，其余项依次对应命令行参数。`--check` 执行解析和字节码生成。CLI 支持导入 `std` 和 `os` 原生模块，`--std` 同时把两个模块的命名空间挂到全局对象上。宿主模块提供缓冲文件和文件描述符读写、格式化输出、文件元数据、符号链接、管道、环境变量、目录操作和定时器。POSIX 平台还支持文件描述符就绪回调。`std.evalScript` 支持顶层 `await`，`std.parseExtJSON` 接受扩展 JSON 格式，`std.exit` 可指定 CLI 的退出状态。语法错误和未捕获异常使进程以非零状态退出。
 
 `--strict` 以严格模式编译入口脚本。`--strip-source` 省去函数源码存储，`Function.prototype.toString()` 返回原生函数形式。`-I FILE` 或 `--include FILE` 可重复指定，在同一全局环境中按顺序执行这些脚本，再加载入口。`-q` 或 `--quit` 初始化引擎后直接退出。

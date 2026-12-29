@@ -88,6 +88,34 @@ void DenseElements::resize(AllocationBudget &allocations, size_t n, Value fill) 
             ensureWritable(allocations, n);
         std::uninitialized_fill_n(owned() + length, n - length, fill);
     }
+    // A list may stay reachable long after a bulk truncation. Return
+    // large unused buffers without reallocating for ordinary size changes.
+    if (n < length && capacity >= 4096 && n <= capacity / 8) {
+        if (n <= inlineCapacity) {
+            std::array<Value, inlineCapacity> kept{};
+            std::copy_n(data(), n, kept.data());
+            releaseOwned();
+            std::construct_at(&small, kept);
+            capacity = inlineCapacity;
+        } else {
+            const auto bytes = n * sizeof(Value);
+            const auto old = reinterpret_cast<uintptr_t>(external.data);
+            // Shrinking is optional. If realloc fails the old buffer and
+            // its full charge remain valid.
+            if (auto *buffer = allocation::resize(const_cast<Value *>(external.data), bytes)) {
+                external.data = static_cast<Value *>(buffer);
+                if (auto *observer = external.observer) {
+                    if (auto *account = observer->account())
+                        account->release(ownedBytes() - bytes);
+                    if (auto *trace = observer->allocationTrace()) {
+                        trace->released(old);
+                        trace->allocated(buffer, bytes);
+                    }
+                }
+                capacity = uint32_t(n);
+            }
+        }
+    }
     length = n;
 }
 void DenseElements::erase(AllocationBudget &allocations, size_t offset) {
