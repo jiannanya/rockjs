@@ -603,9 +603,22 @@ struct CountLoop {
     Location callReceiver{-1, -1};
     int discardedMethod = -1;
 };
+struct RecordSum {
+    // Select an own property by a literal, a stable binding, or one
+    // element of a dense array of column names.
+    struct Field {
+        Location binding{-1, -1};
+        int name = -1, index = -1;
+    };
+    enum class Op : uint8_t { Read, Add, Subtract, Multiply, Divide };
+    Op op = Op::Read;
+    Field left, right;
+    std::optional<Field> store;
+};
 struct EnumerableSum {
     Location source, item, total;
     bool keys, lexical = false;
+    std::unique_ptr<RecordSum> record;
 };
 struct RegExpLiteral {
     std::u16string pattern;

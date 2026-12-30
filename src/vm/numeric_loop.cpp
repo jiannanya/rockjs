@@ -172,7 +172,7 @@ bool Machine::runNumericLoop(const NumericLoop &plan, Env *env) {
                             (other.source != S::Local || other.local.depth < 0))
                             return false;
                     }
-                    object = numericProxyTarget(object, p.written);
+                    object = forwardingProxyTarget(object, p.written);
                     if (!object || object->flavor != Flavor::Plain || object->primitiveWrapper ||
                         !object->shape())
                         return false;

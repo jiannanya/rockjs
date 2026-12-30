@@ -1,6 +1,8 @@
 #include "compiler/element_expression.hpp"
 #include "runtime/object_payload.hpp"
 #include "vm/plain_binary.hpp"
+#include <functional>
+#include <type_traits>
 
 namespace rockjs {
 namespace {
@@ -139,10 +141,13 @@ std::optional<Value> Machine::transformPacked(Native op, std::span<const Value> 
     const bool project =
         records && !reduce && !expression.stepCount && expression.result == ElementExpression::Element;
     auto read = [&](Value item) { return records ? item.object()->elements[slot] : item; };
+    auto isRecord = [&](Value item) {
+        return item.is(Tag::Object) && item.object()->flavor == Flavor::Plain &&
+               !item.object()->primitiveWrapper && item.object()->shape() == shape;
+    };
     auto matches = [&](Value item) {
         if (records) {
-            if (!item.is(Tag::Object) || item.object()->flavor != Flavor::Plain ||
-                item.object()->primitiveWrapper || item.object()->shape() != shape)
+            if (!isRecord(item))
                 return false;
             if (project)
                 return true;
@@ -162,6 +167,59 @@ std::optional<Value> Machine::transformPacked(Native op, std::span<const Value> 
         // callback because the preceding operations have no side effects.
         const bool reverse = op == N::FindLast || op == N::FindLastIndex;
         const bool index = op == N::FindIndex || op == N::FindLastIndex;
+        // Bind the comparison and optional field projection once per
+        // scan. A miss (including a hole) defers to ordinary iteration.
+        if (expression.stepCount == 1) {
+            const auto [operation, left, right] = expression.steps[0];
+            if (left == ElementExpression::Element && right >= ElementExpression::FirstInput &&
+                expression.values[right].is(Tag::Number) && operation >= Operator::Eq) {
+                const auto limit = expression.values[right].asNumber();
+                auto scan = [&](auto compare, auto projected) -> std::optional<Value> {
+                    for (uint32_t n = 0; n < count; ++n) {
+                        if (!(n & 4095))
+                            checkAgentStop();
+                        const uint32_t i = reverse ? count - n - 1 : n;
+                        auto term = items[i];
+                        if constexpr (decltype(projected)::value) {
+                            if (!isRecord(term))
+                                return {};
+                            term = term.object()->elements[slot];
+                        }
+                        if (!term.is(Tag::Number))
+                            return {};
+                        if (compare(term.asNumber(), limit) != (op == N::Every)) {
+                            if (op == N::Some || op == N::Every)
+                                return Value::boolean(op == N::Some);
+                            return index ? Value::number(i) : items[i];
+                        }
+                    }
+                    if (op == N::Some || op == N::Every)
+                        return Value::boolean(op == N::Every);
+                    return index ? Value::number(-1) : Value{};
+                };
+                auto search = [&](auto compare) {
+                    return records ? scan(compare, std::true_type{}) : scan(compare, std::false_type{});
+                };
+                switch (operation) {
+                case Operator::Eq:
+                case Operator::StrictEq:
+                    return search(std::equal_to{});
+                case Operator::Ne:
+                case Operator::StrictNe:
+                    return search(std::not_equal_to{});
+                case Operator::Lt:
+                    return search(std::less{});
+                case Operator::Le:
+                    return search(std::less_equal{});
+                case Operator::Gt:
+                    return search(std::greater{});
+                case Operator::Ge:
+                    return search(std::greater_equal{});
+                default:
+                    break;
+                }
+            }
+        }
         for (uint32_t n = 0; n < count; ++n) {
             checkAgentStop();
             const uint32_t i = reverse ? count - n - 1 : n;

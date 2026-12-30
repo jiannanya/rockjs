@@ -154,6 +154,23 @@ bool Machine::trimArrayLoop(const NumericLoop &plan, Env *env) {
     const bool front = plan.stream == NumericLoop::Stream::TrimFront;
     if (!usesIntrinsic(array, front ? "shift" : "pop", front ? Native::Shift : Native::Pop))
         return false;
+    // Complete the reduction in iteration order before mutating either
+    // binding. A hole or non-number must restart with the original array.
+    if (plan.value >= 0) {
+        auto *total = loopBinding(env, plan.operands[plan.value].local, true);
+        if (!total || !total->is(Tag::Number))
+            return false;
+        double result = total->asNumber();
+        const auto values = array->elements.view();
+        const auto removed = array->length - uint32_t(keep);
+        for (uint32_t i = 0; i < removed; ++i) {
+            const auto item = values[front ? i : array->length - i - 1];
+            if (!item.is(Tag::Number))
+                return false;
+            result += item.asNumber();
+        }
+        *total = Value::number(result, heap);
+    }
     if (front)
         array->elements.removeFront(array->length - uint32_t(keep));
     else
@@ -176,6 +193,25 @@ bool Machine::runStream(const NumericLoop &plan, Env *env, double first, double 
     }
     if (plan.stride > 1 && o->flavor != Flavor::Typed)
         return false;
+    if (plan.stream == Stream::Rotate) {
+        // A handful of shifts on a large queue can reuse its spare
+        // capacity more cheaply than validating and moving every entry.
+        if (o->flavor != Flavor::Array || !o->length || o->length / 32 > end - first ||
+            o->prototype != arrayProto || hasMultipleRealms || heap.due() ||
+            frames.size() >= stackProbeDepth || protectedDepth >= int(stackProbeDepth) ||
+            (stackBudget && stackBudget->exhausted()) || !canMoveDense(o) ||
+            !usesIntrinsic(o, "shift", Native::Shift) || !usesIntrinsic(o, "push", Native::Push) ||
+            std::ranges::any_of(o->elements, [](Value item) { return item.is(Tag::Empty); }))
+            return false;
+        // A hole would be read from the prototype and appended as an
+        // own property. Only dense arrays can rotate their storage directly.
+        const auto amount = uint32_t(end - first) % o->length;
+        if (amount) {
+            auto items = o->elements.edit(heap.allocationBudget());
+            std::rotate(items.begin(), items.begin() + amount, items.end());
+        }
+        return true;
+    }
     auto &v = plan.operands[plan.value];
     bool sum =
         plan.stream == Stream::Sum || plan.stream == Stream::PopSum || plan.stream == Stream::GatherSum;
@@ -224,7 +260,7 @@ bool Machine::runStream(const NumericLoop &plan, Env *env, double first, double 
             return true;
         }
         if (o->flavor == Flavor::Proxy && plan.stream == Stream::Sum) {
-            o = numericProxyTarget(o, false);
+            o = forwardingProxyTarget(o, false);
             if (!o || o->flavor != Flavor::Array || o->indexedFields)
                 return false;
         }
@@ -331,7 +367,7 @@ bool Machine::runStream(const NumericLoop &plan, Env *env, double first, double 
     }
     if (o->flavor == Flavor::Proxy && plan.stream == Stream::Store) {
         // An absent slot could dispatch an inherited setter during the loop.
-        o = numericProxyTarget(o, true);
+        o = forwardingProxyTarget(o, true);
         if (!o || o->flavor != Flavor::Array || o->dictionary() || limit > o->elements.size() ||
             std::ranges::any_of(o->elements.view().subspan(begin, count),
                                 [](Value v) { return v.is(Tag::Empty); }))

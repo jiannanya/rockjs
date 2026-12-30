@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -86,6 +87,22 @@ class Lexer {
 };
 std::u16string utf16(std::string_view input);
 std::string utf8(std::u16string_view input);
+namespace detail {
+std::optional<std::string_view> encodeMultibyte(std::u16string_view, std::span<char>);
+}
+// Return a view into the caller's buffer only for a complete encoding.
+// A truncated prefix must never match another property name.
+inline std::optional<std::string_view> utf8Into(std::u16string_view input, std::span<char> buffer) {
+    if (input.size() > buffer.size())
+        return {};
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] >= 128)
+            return detail::encodeMultibyte(input, buffer);
+        buffer[i] = static_cast<char>(input[i]);
+    }
+    return std::string_view(buffer.data(), input.size());
+}
+std::optional<std::string_view> utf8FromLatin1Into(std::string_view input, std::span<char> buffer);
 std::string cesu8(std::u16string_view input);
 std::string utf8FromLatin1(std::string_view input);
 } // namespace rockjs

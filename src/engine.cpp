@@ -348,10 +348,36 @@ struct Context::State : std::enable_shared_from_this<State>, PromiseRejectionObs
         return !drainJobs || (vm.promiseJobs.empty() && vm.pendingRejections.empty() &&
                               vm.atomicWaiters.empty() && !vm.agent.hostTimers && !vm.agent.hostIo);
     }
-    // Called only with a quiescent VM and validated handles. A write must
-    // neither allocate backing storage nor change a descriptor. In particular,
-    // leave shared literals, holes and inherited setters to the normal turn.
-    bool overwriteData(Value receiver, Value input, Value key, std::u16string_view name = {}) {
+    // Reuse a known transition only when no backing store or descriptor
+    // needs to be allocated. Recheck Object.prototype on every addition:
+    // script can install a setter or a non-writable property at any time.
+    static bool appendData(Machine &vm, Object *object, Value input, std::string_view name) {
+        auto *shape = object->shape();
+        if (!object->extensible || object->dictionary() || !object->elements.hasSpareCapacity() ||
+            shape->size != object->elements.size())
+            return false;
+        const auto *proto = object->prototype;
+        if (proto &&
+            (proto != vm.objectProto || proto->prototype || proto->shape() || !proto->dictionary()))
+            return false;
+        // Avoid an unbounded extra search on a polymorphic root shape.
+        const auto limit = std::min<size_t>(shape->children.size(), 8);
+        for (size_t i = 0; i < limit; ++i) {
+            auto *child = shape->children[i].get();
+            if (child->key != name || child->indexed || !child->writable(shape->size) ||
+                !child->enumerable(shape->size) || !child->configurable(shape->size))
+                continue;
+            if (proto && proto->dictionary()->fields.contains(child->key))
+                return false;
+            object->elements.push_back(vm.heap.allocationBudget(), input);
+            object->setShape(child);
+            return true;
+        }
+        return false;
+    }
+    // Called only with a quiescent VM and validated handles. Leave shared
+    // literals, holes, inherited setters and shape creation to a full turn.
+    bool writeData(Value receiver, Value input, Value key, std::u16string_view name = {}) {
         if (!receiver.is(Tag::Object))
             return false;
         auto *object = receiver.object();
@@ -360,17 +386,22 @@ struct Context::State : std::enable_shared_from_this<State>, PromiseRejectionObs
             return false;
         if (object->flavor == Flavor::Plain && !object->primitiveWrapper && object->shape()) {
             auto *shape = object->shape();
-            int slot;
+            auto store = [&](int slot) {
+                if (slot < 0 || !shape->writable(slot))
+                    return false;
+                object->elements.edit(vm.heap.allocationBudget())[slot] = input;
+                return true;
+            };
             if (key.is(Tag::String))
-                slot = vm.computedOffset(shape, key.stringCell());
-            else if (key.is(Tag::Empty) && name.size() <= 128)
-                slot = shape->find(utf8(name));
-            else
+                return store(vm.computedOffset(shape, key.stringCell()));
+            if (!key.is(Tag::Empty))
                 return false;
-            if (slot < 0 || !shape->writable(slot))
+            char bytes[Shape::maxKeyBytes];
+            const auto text = utf8Into(name, bytes);
+            if (!text)
                 return false;
-            object->elements.edit(vm.heap.allocationBudget())[slot] = input;
-            return true;
+            const int slot = shape->size ? shape->find(*text) : -1;
+            return slot < 0 ? appendData(vm, object, input, *text) : store(slot);
         }
         if (object->flavor == Flavor::Array && !object->indexedFields && key.plainNumber()) {
             const double index = key.asNumber();
@@ -878,6 +909,7 @@ MemoryUsage Context::memoryUsage() const {
 void Context::setMemoryLimit(std::size_t bytes) {
     State::Operation operation(*state);
     state->account.setLimit(bytes);
+    state->session.agent.heap.allocationBudget().limitToHeadroom();
 }
 void Context::setGCThreshold(std::size_t bytes) {
     State::Operation operation(*state);
@@ -1051,9 +1083,11 @@ Context::ValueHandle Context::getProperty(const ValueHandle &base, std::u16strin
             auto *object = receiver.object();
             if (object->flavor == Flavor::Array && name == u"length")
                 return State::retain(state, Value::constant(object->length));
-            if (object->flavor == Flavor::Plain && object->shape() && name.size() <= 128) {
-                if (const auto *slot = object->readShapedField(utf8(name)))
-                    return State::retain(state, *slot);
+            if (object->flavor == Flavor::Plain && object->shape()) {
+                char bytes[Shape::maxKeyBytes];
+                if (const auto text = utf8Into(name, bytes))
+                    if (const auto *slot = object->readShapedField(*text))
+                        return State::retain(state, *slot);
             }
         }
     }
@@ -1064,8 +1098,8 @@ Context::ValueHandle Context::getProperty(const ValueHandle &base, std::u16strin
 }
 void Context::setProperty(const ValueHandle &base, std::u16string_view name, const ValueHandle &value) {
     if (state && state->canAccessData() &&
-        state->overwriteData(State::checkedRoot(base, state)->stored.value,
-                             State::checkedRoot(value, state)->stored.value, Value::empty(), name))
+        state->writeData(State::checkedRoot(base, state)->stored.value,
+                         State::checkedRoot(value, state)->stored.value, Value::empty(), name))
         return;
     auto receiver = base.requireOwner(state);
     auto input = value.requireOwner(state);
@@ -1090,9 +1124,9 @@ Context::ValueHandle Context::getPropertyByKey(const ValueHandle &base, const Va
 }
 void Context::setPropertyByKey(const ValueHandle &base, const ValueHandle &key, const ValueHandle &value) {
     if (state && state->canAccessData() &&
-        state->overwriteData(State::checkedRoot(base, state)->stored.value,
-                             State::checkedRoot(value, state)->stored.value,
-                             State::checkedRoot(key, state)->stored.value))
+        state->writeData(State::checkedRoot(base, state)->stored.value,
+                         State::checkedRoot(value, state)->stored.value,
+                         State::checkedRoot(key, state)->stored.value))
         return;
     auto receiver = base.requireOwner(state);
     auto property = key.requireOwner(state);
@@ -1118,9 +1152,8 @@ Context::ValueHandle Context::getPropertyAtIndex(const ValueHandle &base, std::i
 }
 void Context::setPropertyAtIndex(const ValueHandle &base, std::int64_t index, const ValueHandle &value) {
     if (index >= 0 && index < UINT32_MAX && state && state->canAccessData() &&
-        state->overwriteData(State::checkedRoot(base, state)->stored.value,
-                             State::checkedRoot(value, state)->stored.value,
-                             Value::constant(double(index))))
+        state->writeData(State::checkedRoot(base, state)->stored.value,
+                         State::checkedRoot(value, state)->stored.value, Value::constant(double(index))))
         return;
     auto receiver = base.requireOwner(state);
     auto input = value.requireOwner(state);
@@ -1542,6 +1575,10 @@ std::string Context::toUtf8(const ValueHandle &handle, StringEncoding encoding) 
     if (state && state->canAccessData()) {
         const auto value = State::checkedRoot(handle, state)->stored.value;
         if (value.is(Tag::String)) {
+            // Both encodings preserve ASCII. A direct copy neither
+            // changes the backing nor needs a VM allocation scope.
+            if (auto bytes = value.stringCell()->asciiView())
+                return std::string(*bytes);
             State::Operation operation(*state);
             return encodeString(value, encoding);
         }

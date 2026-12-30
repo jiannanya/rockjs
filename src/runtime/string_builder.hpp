@@ -67,7 +67,7 @@ class StringBuilder {
     StringBuilder &operator+=(std::u16string_view units) {
         if (auto *wide = std::get_if<std::u16string>(&text))
             wide->append(units);
-        else if (std::ranges::all_of(units, [](char16_t unit) { return unit <= UINT8_MAX; }))
+        else if (canNarrowToLatin1(units))
             appendConverted(std::get<std::string>(text), units);
         else
             widen().append(units);
@@ -78,7 +78,7 @@ class StringBuilder {
         // Release substantial slack after an overestimate or geometric growth.
         std::visit(
             [](auto &buffer) {
-                if (buffer.capacity() > 4096 && buffer.capacity() - buffer.size() > buffer.size() / 4)
+                if (buffer.capacity() > 4096 && buffer.capacity() - buffer.size() > buffer.size() / 16)
                     buffer.shrink_to_fit();
             },
             text);

@@ -722,6 +722,29 @@ void numericSearch(rockjs::RunOptions options) {
         let threw=false;
         try{fixed.pop()}catch(e){threw=e instanceof TypeError}
         check(threw && fixed.length===2);
+
+        const rows=Array.from({length:129},(_,value)=>({value}));
+        const bound=110;
+        check(rows.find(r=>r.value>bound)===rows[111]);
+        check(rows.findLast(r=>r.value<=bound)===rows[110]);
+        check(rows.findLastIndex(r=>r.value===0)===0);
+        check(rows.findIndex(r=>r.value>=129)===-1 && rows.every(r=>r.value>=0));
+        rows[73].value=-0;
+        rows[74].value=NaN;
+        check(rows.findLastIndex(r=>r.value==0)===73);
+        check(!rows.every(r=>r.value>=0) && rows.some(r=>r.value!==0));
+        let reads=0;
+        rows[100]={get value(){reads++;return 100}};
+        check(rows.find(r=>r.value===70)===rows[70] && reads===0);
+        check(rows.findLastIndex(r=>r.value<104)===103 && reads===0);
+        check(rows.findIndex(r=>r.value===100)===100 && reads===1);
+        rows[72].value="72";
+        check(rows.some(r=>r.value==72) && !rows.some(r=>r.value===72));
+        delete rows[1];
+        check(rows.every(r=>r.value!==1));
+        threw=false;
+        try{rows.findIndex(r=>r.value===3)}catch(e){threw=e instanceof TypeError}
+        check(threw);
     )JS");
 }
 
@@ -907,6 +930,75 @@ void queueAndSearch(rockjs::RunOptions options) {
             check(a[0]===1 && a[3]===70 && b[0]===3 && b[1]===123 && literal()[4]===4,"literal ranges");
             check(trim(a,3.7)===3 && take(literal(),3.2)===13,"fractional limits");
         }
+        function left(a,k){let n=0;while(a.length>k)n+=a.shift();return n}
+        function right(a,k){let n=0;while(a.length>=k)n+=a.pop();return n}
+        function rotate(a,start,end){
+            let i=start;
+            for(;i<end;++i)a.push(a.shift());
+            return i;
+        }
+        for(const size of [1,3,4,8,9,64,257,1024]) {
+            for(const times of [0,1,8,11,19,size,2*size+3]){
+                const a=sequence(size);
+                check(rotate(a,4,4+times)===4+times,"rotate index");
+                for(let i=0;i<size;++i)check(a[i]===(i+times)%size,"rotate order");
+            }
+            const a=sequence(size), b=sequence(size);
+            const limit=Math.floor(size/3), removed=size-limit;
+            check(left(a,limit+0.25)===removed*(removed-1)/2 && a.length===limit,"consume front");
+            check(right(b,limit+0.25)===(size-1+limit)*removed/2 && b.length===limit,"consume back");
+        }
+        const empty=[];
+        rotate(empty,0,10);
+        check(empty.length===1 && empty[0]===undefined,"shift empty");
+        const pos=literal();
+        rotate(pos,0,19);
+        check(pos[0]===3 && pos[15]===2 && literal()[0]===0,"rotate shared literal");
+        const sparse=literal();
+        delete sparse[2];
+        rotate(sparse,0,9);
+        check(Object.hasOwn(sparse,9) && sparse[9]===undefined,"rotate hole");
+        const labels=literal();
+        labels[13]="A";
+        check(left(labels,0)==="78A1415" && !labels.length,"late string in sum");
+        const guarded=literal();
+        function consumeChangingLimit(a) {let n=0;while(a.length>n)n+=a.shift();return n}
+        check(consumeChangingLimit(guarded)===15 && guarded.length===10 && guarded[0]===6,"accumulator bound");
+        let moves=0;
+        const special=literal();
+        special.shift=function(){moves++;return Array.prototype.shift.call(this)};
+        rotate(special,0,17);
+        check(moves===17 && special[0]===1,"custom rotate");
+        check(left(special,0)===120 && moves===33,"custom consume");
+        const abrupt=literal();
+        let seen=0;
+        Object.defineProperty(abrupt,3,{get(){seen++;throw 11},configurable:true});
+        try {right(abrupt,1)} catch(e){check(e===11,"abrupt pop")}
+        check(seen===1 && abrupt.length===4,"pop throw order");
+        const immutable=Object.freeze(literal());
+        let readonly=false;
+        try {rotate(immutable,0,16)} catch(e){readonly=e instanceof TypeError}
+        check(readonly && immutable[0]===0,"frozen rotation");
+        const scan=sequence(128);
+        scan[2]=-0;scan[10]=NaN;
+        const high=126, low=4;
+        check(scan.findIndex(v=>v===-0)===0 && Object.is(scan.findLast(v=>v===0),-0),"zero predicate");
+        check(scan.some(v=>v>high) && !scan.every(v=>v>=0) && scan.findIndex(v=>v!=v)===10,"nan");
+        check(scan.findLastIndex(v=>v<low)===3 && scan.findIndex(v=>v>=high)===126,"bounds");
+        check(scan.findIndex(v=>v<=low)===0 && scan.every(v=>v!==999),"not equal");
+        const delayed=sequence(64);
+        let reads=0;
+        Object.defineProperty(delayed,50,{get(){reads++;return 1}});
+        check(delayed.find(v=>v>31)===32 && !reads,"early predicate");
+        check(delayed.findLastIndex(v=>v<3)===50 && reads===1,"reverse getter");
+        const absent=sequence(64);
+        delete absent[50];
+        check(absent.every(v=>v>=0) && absent.findIndex(v=>v!=v)===-1,"skipped hole");
+        Object.setPrototypeOf(absent,{__proto__:Array.prototype,get 50(){reads++;return -1}});
+        check(absent.some(v=>v<0) && reads===2,"inherited predicate");
+        const coerce=sequence(64);
+        coerce[58]={valueOf(){reads++;return 99}};
+        check(coerce.findIndex(v=>v>70)===58 && reads===3,"late number coercion");
         const holey=literal();
         delete holey[0]; delete holey[3]; delete holey[5];
         check(holey.shift()===undefined && !(2 in holey),"shift holes");
@@ -1093,6 +1185,190 @@ void cyclicReadsAndSorting(rockjs::RunOptions options) {
     )JS");
 }
 
+void recordIteration(rockjs::RunOptions options) {
+    Context ctx(std::cout, options);
+    ctx.run(R"JS(
+        function check(b,m){if(!b) throw new Error(m)}
+        function total(rows){let n=0;for(const row of rows) n+=row.qty*row.price;return n}
+        function column(rows,key){let n=0;for(let row of rows) n+=row[key];return n}
+        function apply(rows,keys) {
+            let n=0;
+            for(const row of rows) {
+                row[keys[0]]=row[keys[0]]+row[keys[1]];
+                n+=row[keys[0]];
+            }
+            return n;
+        }
+        function update(rows) {
+            "use strict";
+            let n=0;
+            for(let row of rows){row.qty=row.qty-row.price;n+=row.qty}
+            return n;
+        }
+        const make=()=>Array.from({length:32},(_,i)=>({qty:i,price:2}));
+        const keys=["qty","price"], rows=make();
+        // The product in the second row rounds to one before addition.
+        const rounded=make();
+        for(const row of rounded)row.qty=0;
+        rounded[0].qty=-1; rounded[0].price=1;
+        rounded[1].qty=1+2**-27; rounded[1].price=1-2**-27;
+        check(Object.is(total(rounded),0),"separate product rounding");
+        check(total(rows)===992 && column(rows,"price")===64,"plain fields");
+        check(apply(rows,keys)===560 && column(rows,"qty")===560 && update(rows)===496,"write");
+        const shared=rows[0];
+        check(apply(Array(16).fill(shared),keys)===272 && shared.qty===32,"aliased row");
+        const alias=make();
+        check(apply(alias,["qty","qty"])===992 && alias[31].qty===62,"aliased fields");
+        let hits=0;
+        const mixed=make();
+        Object.defineProperty(mixed[30],"price",{get(){hits++;return 4}});
+        check(apply(mixed,keys)===562 && hits===1 && mixed[0].qty===2,"late getter");
+        const read=make();
+        read[31].qty="3";
+        check(column(read,"qty")==="4653","late coercion");
+        let writes=0;
+        const proxied=make();
+        proxied[29]=new Proxy(proxied[29],{set(t,k,v){writes++;t[k]=v;return true}});
+        check(update(proxied)===432 && writes===1 && proxied[1].qty===-1,"late proxy");
+        const forwarding={
+            get(t,k){return t[k]},
+            set(t,k,v){t[k]=v;return true}
+        };
+        const wrap=a=>a.map(v=>new Proxy(v,forwarding));
+        const original=make(), list=wrap(original);
+        check(total(list)===992 && apply(list,keys)===560 && original[31].qty===33,"forwarded rows");
+        const readTrap=forwarding.get, writeTrap=forwarding.set;
+        let reads=0;
+        forwarding.get=(o,k)=>{reads++;return o[k]};
+        check(total(list)===1120 && reads===64,"changed read handler");
+        forwarding.get=readTrap;
+        writes=0;
+        forwarding.set=(o,k,v)=>{writes++;o[k]=v;return true};
+        check(update(list)===496 && writes===32,"changed write handler");
+        forwarding.set=writeTrap;
+        const partial=make(), batch=wrap(partial);
+        const revoked=Proxy.revocable(partial[29],forwarding);
+        batch[29]=revoked.proxy;
+        revoked.revoke();
+        let failed=false;
+        try{apply(batch,keys)}catch(e){failed=e instanceof TypeError}
+        check(failed && partial[0].qty===2 && partial[28].qty===30 && partial[30].qty===30,"late revoke");
+        const diverse=wrap(make());
+        reads=0;
+        diverse[25]=new Proxy({qty:25,price:2},{get get(){++reads;return readTrap}});
+        check(total(diverse)===992 && reads===2,"different handler");
+        const observed=make();
+        Object.defineProperty(observed[31],"price",{get(){++reads;return 4}});
+        check(total(wrap(observed))===1054 && reads===3,"forwarded accessor");
+        const frozen=make();
+        Object.freeze(frozen[29]);
+        let threw=false;
+        try {update(frozen)} catch(e){threw=e instanceof TypeError}
+        check(threw && frozen[0].qty===-2 && frozen[30].qty===30,"readonly field");
+        const inherited=make();
+        inherited[30]=Object.create({qty:30,price:2});
+        check(total(inherited)===992 && apply(inherited,keys)===560,"prototype");
+        const custom=make();
+        custom[Symbol.iterator]=function*(){yield this[2];yield this[5]};
+        check(total(custom)===14,"custom iterator");
+        const modified=make(), tricky=["qty","price"];
+        Object.defineProperty(tricky,1,{get(){hits++;return "price"}});
+        hits=0;
+        check(apply(modified,tricky)===560 && hits===32,"key accessor");
+        hits=0;
+        const dynamic={toString(){hits++;return "qty"}};
+        check(column(make(),dynamic)===496 && hits===32,"key conversion");
+        function invalid(rows) {
+            const n=0;
+            for(const row of rows) n+=row.qty;
+        }
+        threw=false;
+        try {invalid(rows)} catch(e){threw=e instanceof TypeError}
+        check(threw,"constant accumulator");
+        function tdz(rows) {
+            for(const row of rows) n+=row.qty;
+            let n;
+        }
+        threw=false;
+        try {tdz(rows)} catch(e){threw=e instanceof ReferenceError}
+        check(threw,"uninitialized accumulator");
+        const values=make();
+        values[1].qty=Infinity;values[2].qty=-Infinity;
+        check(Number.isNaN(total(values)),"non-finite sum");
+        const fractional=make();
+        fractional[0].price=-Infinity;
+        function divide(a){
+            let n=0;
+            for(let row of a){row.qty=row.qty/row.price;n+=row.qty}
+            return n;
+        }
+        check(divide(fractional)===248 && Object.is(fractional[0].qty,-0),"signed zero");
+    )JS");
+}
+
+void stringBatches(rockjs::RunOptions options) {
+    Context ctx(std::cout, options);
+    ctx.run(R"JS(
+        function check(b,m){if(!b)throw new Error(m)}
+        function tag(prefix,value){return prefix+value+" items"}
+        function bytes(prefix,value){return prefix+value+"é\x00"}
+        function wide(prefix,value){return prefix+value+"🎨中"}
+        function branch(prefix,n,on){return (on?prefix+n:"off")+" items"}
+        const values=[NaN,-Infinity,-0,1e-8,1e21,0,123,"","café","水","🙂","\udc00","x".repeat(99)];
+        for(const prefix of ["","abc","µÿ","水","a".repeat(89),"é".repeat(90),"😀".repeat(48)]){
+            for(const v of values) {
+                const expected=prefix.concat(String(v));
+                check(tag(prefix,v)===expected.concat(" items"),"joined suffix");
+                check(bytes(prefix,v)===expected.concat("é\x00"),"Latin-1 suffix");
+                check(wide(prefix,v)===expected.concat("🎨中"),"Unicode suffix");
+                check(branch(prefix,v,true)===tag(prefix,v) && branch(prefix,v,false)==="off items","branch");
+            }
+        }
+        let calls=0;
+        check(tag("n",{valueOf(){calls++;return 5}})==="n5 items" && calls===1,"coercion count");
+        let threw=false;
+        try{tag("n",Symbol("not text"))}catch(e){threw=e instanceof TypeError}
+        check(threw,"symbol conversion");
+        const labels=[];
+        function fill(base) {
+            for(let i=0;i<5000;i++)labels[i]="prefix "+(base+i%1200)+" items";
+        }
+        function verify(base){
+            for(let i=0;i<labels.length;i++)
+                check(labels[i]===["prefix ",base+i%1200," items"].join(""),"label after collection");
+        }
+        fill(0);
+    )JS");
+    ctx.collectGarbage();
+    ctx.setGCThreshold(8192);
+    ctx.run("verify(0);fill(3000);verify(3000)");
+    auto first = ctx.makeUtf8String("abc");
+    for (int i = 0; i < 3; ++i) {
+        const auto reused = ctx.makeUtf8String("abc");
+        check(first.asString() == u"abc" && ctx.toUtf8(reused) == "abc", "host reuse");
+        auto next = ctx.makeUtf8String("abd");
+        check(ctx.toUtf8(next) == "abd" && ctx.toUtf8(reused) == "abc", "changed host input");
+        check(ctx.toUtf8(ctx.makeUtf8String("水")) == "水", "multibyte host input");
+        std::string raw("a\0c", 3);
+        auto copy = ctx.makeUtf8String(raw);
+        raw[2] = 'b';
+        check(ctx.toUtf8(copy) == std::string("a\0c", 3) && ctx.toUtf8(ctx.makeUtf8String(raw)) == raw,
+              "borrowed host bytes");
+        ctx.collectGarbage();
+    }
+    auto mixed = ctx.evaluateScript("['a\\x00b','\\u00ff\\u00e9','中文','\\ud800\\udc00']");
+    for (int round = 0; round < 3; ++round) {
+        check(ctx.toUtf8(ctx.getPropertyAtIndex(mixed, 0)) == std::string("a\0b", 3), "ASCII null");
+        check(ctx.toUtf8(ctx.getPropertyAtIndex(mixed, 1)) == "ÿé", "Latin-1 output");
+        check(ctx.toUtf8(ctx.getPropertyAtIndex(mixed, 2)) == "中文", "Unicode output");
+        const auto pair = ctx.getPropertyAtIndex(mixed, 3);
+        check(ctx.toUtf8(pair).size() == 4 &&
+                  ctx.toUtf8(pair, rockjs::StringEncoding::Cesu8).size() == 6,
+              "UTF-8 and CESU-8");
+        ctx.collectGarbage();
+    }
+}
+
 void repeatedJson(rockjs::RunOptions options) {
     Context ctx(std::cout, options);
     ctx.run(R"JS(
@@ -1115,6 +1391,42 @@ void repeatedJson(rockjs::RunOptions options) {
             const parsed=JSON.parse(JSON.stringify(parts));
             for(let i=0;i<parts.length;i++) check(parsed[i]===parts[i],"quote boundary");
         }
+        const long="水".repeat(240), tail="x".repeat(255);
+        const messages=Array.from({length:280},(_,i)=>long+(i%9)+tail);
+        messages[54]=messages[55]=tail+"\n"+long;
+        messages[56]=messages[57]=tail+"\u0000"+long;
+        const serialized=JSON.stringify(messages);
+        const restored=JSON.parse(serialized);
+        check(restored.every((v,i)=>v===messages[i]),"repeated long tokens");
+        for(const n of [0,1,7,8,15,16,31,32,63,64,127,128,129,254,255,256,257,511,512]) {
+            const txt="a".repeat(n);
+            const row={a:txt,b:long,c:"\n\""+txt,d:"中文",e:txt,f:"\n\""+txt};
+            const list=Array(80).fill(row);
+            const plain=JSON.stringify(list);
+            check(plain===JSON.stringify(list,(k,v)=>v),"buffer boundary");
+            check(JSON.parse(plain)[78].c===row.c,"escaped boundary");
+        }
+        // Cached key spellings, pending fields and nested values can
+        // all change independently between successive rows.
+        for (const name of ["x", "left", "field09", "状态", "abc\\def", "abc\\deg"]) {
+            const nested=Array.from({length:40},(_,i)=>({
+                [name]:i, title:"item "+i,
+                detail:{[name]:i+1,title:"next",items:[{id:i,ok:true,foo:null}]},
+                done:i%2===0, flag:false, empty:null, tail:"🙂", value:i-3
+            }));
+            const text=JSON.stringify(nested);
+            check(JSON.stringify(JSON.parse(text))===text,"nested field buffer");
+        }
+        const repeated=JSON.parse('[{"a":1,"b":2},{"a":3,"b":{"a":4,"b":5},"c":6,"a":7}]');
+        check(repeated[1].a===7 && repeated[1].b.a===4 && repeated[1].c===6,"nested duplicate");
+        for (const token of ['{"z":trueX}', '{"y":fals}', '{"x":nul}', '{"a":1,"b":2,"b":}']) {
+            try { JSON.parse(token); throw new Error("accepted "+token) }
+            catch(e){check(e instanceof SyntaxError,"invalid member")}
+        }
+        const integers=[0,-0,1,9,10,11,99,100,101,999,1000,1001,9999,10000,10001,
+                        12345678,-123456789,2147483647,-2147483648,2147483648,0.25,1e100];
+        const numbers=Array.from({length:5000},(_,i)=>integers[i%integers.length]);
+        check(JSON.stringify(numbers)==="["+numbers.join(",")+"]","integer formatting");
         const values=JSON.parse('["a\\tb","a\\tb","a\\u0009b","a\\tbc"]',
             function(key,v){return key==="1"?v+"!":v});
         check(values.join("|")==="a\tb|a\tb!|a\tb|a\tbc","escaped reviver");
@@ -1132,6 +1444,97 @@ void repeatedJson(rockjs::RunOptions options) {
             catch(e){check(e instanceof SyntaxError,"number error")}
         }
     )JS");
+}
+
+void hostTransitions(rockjs::RunOptions options) {
+    Context ctx(std::cout, options);
+    auto key = ctx.makeString(u"column");
+    auto scalar = ctx.makeNumber(42);
+    auto first = ctx.makeObject();
+    ctx.setProperty(first, u"column", scalar);
+    auto second = ctx.makeObject();
+    ctx.setProperty(second, u"column", first);
+    ctx.setProperty(second, u"label", key);
+    ctx.collectGarbage();
+    check(ctx.getProperty(ctx.getProperty(second, u"column"), u"column").asNumber() == 42,
+          "host transition root");
+    auto verify = ctx.evaluateScript(R"JS(
+        o => {
+            const d=Object.getOwnPropertyDescriptor(o,"column");
+            return d.enumerable && d.writable && d.configurable &&
+                   Object.keys(o).join(",")==="column,label";
+        }
+    )JS");
+    check(ctx.call(verify, {&second, 1}).asBoolean(), "host transition descriptors");
+
+    ctx.run("Object.defineProperty(Object.prototype,'column',"
+            "{configurable:true,set(v){this.saved=v+1}})");
+    auto inherited = ctx.makeObject();
+    ctx.setProperty(inherited, u"column", scalar);
+    check(ctx.getProperty(inherited, u"saved").asNumber() == 43, "new prototype setter");
+    ctx.run("Object.defineProperty(Object.prototype,'column',{value:1,writable:false})");
+    expect<rockjs::Error>([&] { ctx.setProperty(inherited, u"column", scalar); }, "read-only parent");
+    auto blocked = ctx.makeObject();
+    expect<rockjs::Error>([&] { ctx.setProperty(blocked, u"column", scalar); }, "blocked transition");
+    ctx.run("delete Object.prototype.column");
+    ctx.setProperty(blocked, u"column", scalar);
+    check(ctx.getPropertyByKey(blocked, key).asNumber() == 42, "restored transition");
+    auto closed = ctx.evaluateScript("Object.preventExtensions({})");
+    expect<rockjs::Error>([&] { ctx.setProperty(closed, u"column", scalar); }, "not extensible");
+    auto proxy = ctx.evaluateScript("new Proxy({},{set(t,k,v){t[k]=v+2;return true}})");
+    ctx.setProperty(proxy, u"column", scalar);
+    check(ctx.getProperty(proxy, u"column").asNumber() == 44, "proxy transition");
+
+    const std::vector<std::u16string> names{u"",
+                                            std::u16string(u"a\0b", 3),
+                                            u"列🙂",
+                                            std::u16string(128, u'x'),
+                                            std::u16string(129, u'y'),
+                                            std::u16string(1, char16_t(0xd800)),
+                                            u"12"};
+    for (const auto &name : names)
+        for (int i = 0; i < 2; ++i) {
+            auto row = ctx.makeObject();
+            ctx.setProperty(row, name, key);
+            check(ctx.getProperty(row, name).asString() == u"column", "UTF-16 transition");
+            ctx.setProperty(row, name, scalar);
+            check(ctx.getProperty(row, name).asNumber() == 42, "UTF-16 overwrite");
+        }
+    // Exactly 128 encoded bytes in each case. Appending one unit still
+    // fits the UTF-16 input bound, but must miss the shorter property.
+    for (const auto &name :
+         {std::u16string(64, u'é'), std::u16string(42, u'列') + u"ab", std::u16string(124, u'x') + u"🙂",
+          std::u16string(125, u'y') + char16_t(0xdc00)}) {
+        auto row = ctx.makeObject();
+        auto exact = ctx.makeString(name);
+        auto more = ctx.makeString(name + u"z");
+        ctx.setProperty(row, name, scalar);
+        check(ctx.getPropertyByKey(row, exact).asNumber() == 42, "encoded field at capacity");
+        check(ctx.getProperty(row, name + u"z").kind() == Handle::Kind::Undefined &&
+                  ctx.getPropertyByKey(row, more).kind() == Handle::Kind::Undefined,
+              "truncated property read");
+        ctx.setPropertyByKey(row, exact, ctx.makeNumber(8));
+        ctx.setProperty(row, name + u"z", scalar);
+        check(ctx.getProperty(row, name).asNumber() == 8 &&
+                  ctx.getPropertyByKey(row, more).asNumber() == 42,
+              "truncated property write");
+    }
+    ctx.run(R"JS(
+        const forwarded=new Proxy({"列🙂":7,"café":11,"\ud800":33},
+                                  {get(t,k){return t[k]},set(t,k,v){t[k]=v;return true}});
+        for(const key of ["列🙂","café","\ud800"]){
+            const old=forwarded[key];
+            forwarded[key]=old+2;
+            if(forwarded[key]!==old+2)throw new Error("forwarded Unicode key");
+        }
+        if(forwarded["列🙂"]!==9||forwarded["café"]!==13||forwarded["\ud800"]!==35)
+            throw new Error("forwarded Unicode properties");
+    )JS");
+    Context other(std::cout, options);
+    auto foreign = other.makeObject();
+    auto target = ctx.makeObject();
+    expect<rockjs::Error>([&] { ctx.setProperty(target, u"column", foreign); }, "foreign transition");
+    check(ctx.ownPropertyKeys(target).empty(), "foreign transition side effect");
 }
 
 void hostWritesAndRoots(rockjs::RunOptions options) {
@@ -1216,6 +1619,63 @@ void hostWritesAndRoots(rockjs::RunOptions options) {
     expect<rockjs::Error>([&] { ctx.setPropertyAtIndex(array, 0, foreign); }, "foreign element");
 }
 
+void refreshRecords(rockjs::RunOptions options) {
+    options.memoryLimit = 4 << 20;
+    Context ctx(std::cout, options);
+    auto refresh = ctx.evaluateScript(R"JS(
+        const input = [2500,2551].map(length => JSON.stringify(
+            Array.from({length},(_,id)=>({id,label:"row "+(id%6),ok:id%2===0}))));
+        let saved;
+        function load(index) {
+            saved=JSON.parse(input[index]);
+            return saved.length+saved[2].id+saved[20].label.length;
+        }
+        load
+    )JS");
+    size_t warm = 0;
+    for (int pass = 0; pass < 192; ++pass) {
+        const bool extra = pass % 3 == 0;
+        auto index = ctx.makeNumber(extra);
+        check(ctx.call(refresh, {&index, 1}).asNumber() == (extra ? 2558 : 2507), "refresh records");
+        if (pass % 16 == 15) {
+            ctx.collectGarbage();
+            const auto allocated = ctx.memoryUsage().heap.objects.bytes;
+            if (!warm)
+                warm = allocated;
+            check(allocated <= warm + (64 << 10), "fragmented record batches");
+        }
+    }
+}
+
+void retainedRecords(rockjs::RunOptions options) {
+    options.memoryLimit = 4 << 20;
+    Context ctx(std::cout, options);
+    auto rows = ctx.evaluateScript("Array.from({length:10000},(_,id)=>({id,name:'ready'}))");
+    ctx.collectGarbage();
+    const auto before = ctx.memoryUsage();
+    ctx.setMemoryLimit(before.allocatedBytes + (192 << 10));
+    for (int i = 0; i < 12000; ++i) {
+        auto entry = ctx.makeObject();
+        ctx.setProperty(entry, u"id", ctx.makeNumber(i));
+        ctx.setProperty(entry, u"name", ctx.makeUtf8String("entry"));
+        if (i == 4096)
+            ctx.setPropertyAtIndex(rows, 0, entry);
+    }
+    auto after = ctx.memoryUsage();
+    check(after.gcCount > before.gcCount && after.allocatedBytes <= after.memoryLimit,
+          "host allocation under reduced limit");
+    check(ctx.getProperty(ctx.getPropertyAtIndex(rows, 0), u"id").asNumber() == 4096 &&
+              ctx.getProperty(ctx.getPropertyAtIndex(rows, 9999), u"id").asNumber() == 9999,
+          "host batch references");
+    ctx.collectGarbage();
+    ctx.setGCThreshold(1 << 20);
+    ctx.setMemoryLimit(ctx.memoryUsage().allocatedBytes + (128 << 10));
+    const auto manual = ctx.memoryUsage().gcCount;
+    for (int i = 0; i < 1100; ++i)
+        ctx.makeObject();
+    check(ctx.memoryUsage().gcCount == manual, "fixed threshold after limit change");
+}
+
 void garbage(rockjs::RunOptions options) {
     options.memoryLimit = 4 << 20;
     Context ctx(std::cout, options);
@@ -1277,11 +1737,16 @@ int main() {
             compactInputs(options);
             queueAndSearch(options);
             cyclicReadsAndSorting(options);
+            recordIteration(options);
+            stringBatches(options);
             repeatedJson(options);
+            hostTransitions(options);
             hostWritesAndRoots(options);
             directReads(options);
             records(options);
             storage(options);
+            refreshRecords(options);
+            retainedRecords(options);
             garbage(options);
             packedArrays(options);
             dataPaths(options);
@@ -1290,7 +1755,10 @@ int main() {
             compactInputs(options);
             queueAndSearch(options);
             cyclicReadsAndSorting(options);
+            recordIteration(options);
+            stringBatches(options);
             repeatedJson(options);
+            hostTransitions(options);
             hostWritesAndRoots(options);
             directReads(options);
             packedArrays(options);
@@ -1310,7 +1778,10 @@ int main() {
             compactInputs(options);
             queueAndSearch(options);
             cyclicReadsAndSorting(options);
+            recordIteration(options);
+            stringBatches(options);
             repeatedJson(options);
+            hostTransitions(options);
             hostWritesAndRoots(options);
             directReads(options);
         }

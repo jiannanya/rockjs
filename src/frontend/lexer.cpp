@@ -13,7 +13,7 @@
 #include <cstring>
 namespace rockjs {
 namespace {
-void put(std::string &out, unsigned cp) {
+template <class Output> void put(Output &out, unsigned cp) {
     if (cp < 128)
         out += char(cp);
     else if (cp < 2048) {
@@ -125,11 +125,21 @@ size_t punctuationLength(std::string_view source) {
 }
 } // namespace
 namespace {
-template <bool combineSurrogates>
-std::string encodeUtf8(std::u16string_view input) {
-    if (std::all_of(input.begin(), input.end(), [](char16_t c) { return c < 128; }))
-        return std::string(input.begin(), input.end());
-    std::string out;
+struct BoundedUtf8 {
+    std::span<char> buffer;
+    size_t written = 0;
+    void operator+=(char c) {
+        if (written < buffer.size())
+            buffer[written] = c;
+        ++written;
+    }
+    std::optional<std::string_view> result() const {
+        if (written > buffer.size())
+            return {};
+        return std::string_view(buffer.data(), written);
+    }
+};
+template <bool combineSurrogates, class Output> void appendUtf8(Output &out, std::u16string_view input) {
     for (size_t i = 0; i < input.size(); i++) {
         unsigned c = input[i];
         if (combineSurrogates && c >= 0xd800 && c <= 0xdbff && i + 1 < input.size() &&
@@ -137,9 +147,31 @@ std::string encodeUtf8(std::u16string_view input) {
             c = 0x10000 + ((c - 0xd800) << 10) + (input[++i] - 0xdc00);
         put(out, c);
     }
+}
+template <bool combineSurrogates> std::string encodeUtf8(std::u16string_view input) {
+    if (std::all_of(input.begin(), input.end(), [](char16_t c) { return c < 128; }))
+        return std::string(input.begin(), input.end());
+    std::string out;
+    appendUtf8<combineSurrogates>(out, input);
     return out;
 }
 } // namespace
+std::optional<std::string_view> detail::encodeMultibyte(std::u16string_view input,
+                                                        std::span<char> buffer) {
+    if (input.size() > buffer.size())
+        return {};
+    BoundedUtf8 out{buffer};
+    appendUtf8<true>(out, input);
+    return out.result();
+}
+std::optional<std::string_view> utf8FromLatin1Into(std::string_view input, std::span<char> buffer) {
+    if (input.size() > buffer.size())
+        return {};
+    BoundedUtf8 out{buffer};
+    for (unsigned char c : input)
+        put(out, c);
+    return out.result();
+}
 std::string utf8(std::u16string_view input) {
     return encodeUtf8<true>(input);
 }

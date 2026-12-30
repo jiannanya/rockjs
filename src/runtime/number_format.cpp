@@ -179,7 +179,7 @@ Value Machine::formatFixed(Value self, std::span<const Value> args) {
         auto end = std::to_chars(buffer, buffer + sizeof buffer, x.asNumber() == 0 ? 0. : x.asNumber(),
                                  std::chars_format::fixed, digits)
                        .ptr;
-        return text(std::string_view(buffer, end - buffer));
+        return copyString(std::string_view(buffer, end - buffer));
     }
     double frac = std::frexp(std::abs(x.asNumber()), &exp);
     BigInt scaled(uint64_t(std::ldexp(frac, 53)));

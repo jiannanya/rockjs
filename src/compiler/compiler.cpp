@@ -1970,6 +1970,94 @@ class Emitter {
             fail("invalid statement");
         }
     }
+    // A for-of reduction may compute a column and then sum that same
+    // column. Leave the original loop intact for every failed runtime guard.
+    int recordSum(const Node &body, std::string_view item) {
+        const Node *term = &body;
+        const Node *store = nullptr;
+        if (body.kind == K::Block) {
+            if (body.children.size() != 2)
+                return -1;
+            store = body.children[0].get();
+            term = body.children[1].get();
+            if (store->kind != K::Expr)
+                return -1;
+            store = store->children[0].get();
+            if (store->kind != K::Assign || store->text != "=")
+                return -1;
+        }
+        if (term->kind != K::Expr)
+            return -1;
+        const auto &add = *term->children[0];
+        if (add.kind != K::Assign || add.text != "+=" || add.children[0]->kind != K::Name ||
+            add.children[0]->text == item)
+            return -1;
+        const auto &rhs = *add.children[1];
+        if (rhs.kind != K::Member && rhs.kind != K::Binary)
+            return -1;
+
+        auto field = [&](const Node &member, RecordSum::Field &out) {
+            if (member.kind != K::Member || member.optional || member.children[0]->kind != K::Name ||
+                member.children[0]->text != item)
+                return false;
+            auto *key = member.children[1].get();
+            if (key->kind == K::String) {
+                out.name = u.intern(key->text);
+                return true;
+            }
+            if (key->kind == K::Member && !key->optional && key->children[1]->kind == K::Number) {
+                const auto index = key->children[1]->number();
+                if (!(index >= 0 && index <= INT32_MAX) || std::trunc(index) != index)
+                    return false;
+                out.index = int(index);
+                key = key->children[0].get();
+            }
+            if (key->kind != K::Name || key->text == item || key->text == add.children[0]->text)
+                return false;
+            auto loc = address(key->text);
+            if (loc.depth < -1)
+                return false;
+            out.binding = {loc.depth, loc.slot};
+            return true;
+        };
+        RecordSum plan;
+        if (store) {
+            RecordSum::Field read;
+            auto &dest = plan.store.emplace();
+            if (!field(*store->children[0], dest) || !field(rhs, read) || read.name != dest.name ||
+                read.index != dest.index || read.binding.depth != dest.binding.depth ||
+                read.binding.slot != dest.binding.slot)
+                return -1;
+        }
+        const auto &value = store ? *store->children[1] : rhs;
+        if (value.kind == K::Binary) {
+            if (value.text == "+")
+                plan.op = RecordSum::Op::Add;
+            else if (value.text == "-")
+                plan.op = RecordSum::Op::Subtract;
+            else if (value.text == "*")
+                plan.op = RecordSum::Op::Multiply;
+            else if (value.text == "/")
+                plan.op = RecordSum::Op::Divide;
+            else
+                return -1;
+            if (!field(*value.children[0], plan.left) || !field(*value.children[1], plan.right))
+                return -1;
+        } else if (!field(value, plan.left))
+            return -1;
+        const auto total = address(add.children[0]->text);
+        if (total.depth < 0 ||
+            u.program.layouts[scopes[scopes.size() - 1 - total.depth].layout].isConstant(total.slot))
+            return -1;
+        const auto id = int(u.program.enumerableSums.size());
+        u.program.enumerableSums.push_back({{-1, -1},
+                                            {-1, -1},
+                                            {total.depth, total.slot},
+                                            false,
+                                            true,
+                                            std::make_unique<RecordSum>(plan)});
+        return emit(Op::EnumerableSum, 0, id);
+    }
     int enumerableSum(const Node &n, std::string_view item, bool generator = false,
                       bool lexical = false) {
         const bool keys = n.text == "in";
@@ -1979,6 +2067,10 @@ class Emitter {
         const Node *body = n.children[2].get();
         while (body->kind == K::Block && body->children.size() == 1)
             body = body->children[0].get();
+        if (lexical && !keys && !generator && !u.program.quickJSCompatibility) {
+            if (int fast = recordSum(*body, item); fast >= 0)
+                return fast;
+        }
         if (body->kind != K::Expr)
             return -1;
         auto &expr = *body->children[0];
@@ -2003,7 +2095,7 @@ class Emitter {
         int id = int(u.program.enumerableSums.size());
         auto src = keys ? address(iterable) : Address{-1, -1};
         u.program.enumerableSums.push_back(
-            {{src.depth, src.slot}, {dest.depth, dest.slot}, {acc.depth, acc.slot}, keys, lexical});
+            {{src.depth, src.slot}, {dest.depth, dest.slot}, {acc.depth, acc.slot}, keys, lexical, {}});
         return emit(generator ? Op::GeneratorSum : Op::EnumerableSum, 0, id);
     }
     void appendElement(const Node &item) {

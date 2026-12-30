@@ -1,7 +1,7 @@
 #pragma once
 #include "platform/transient_memory.hpp"
+#include "rockjs/engine.hpp"
 #include "runtime/cell_page_pool.hpp"
-#include "rockjs/memory_usage.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -158,9 +158,61 @@ template<class T, bool markInPage = false> class CellArena {
     static std::pair<Page *, size_t> markedSlot(const T *cell) requires (markInPage) {
         const auto address = reinterpret_cast<uintptr_t>(cell);
         auto *page = reinterpret_cast<Page *>(address & ~(uintptr_t(compactPageAlignment) - 1));
-        const auto index = (address - reinterpret_cast<uintptr_t>(page->storage)) / sizeof(T);
+        // Compact pages always place their first cell immediately after
+        // the header. Resolve the bitmap word without loading page->storage.
+        const auto offset = address & (compactPageAlignment - 1);
+        assert(offset >= sizeof(Page) && (offset - sizeof(Page)) % sizeof(T) == 0);
+        const auto index = (offset - sizeof(Page)) / sizeof(T);
         assert(index < page->slotCount && page->occupied[index / 64] & (UINT64_C(1) << (index & 63)));
         return {page, index};
+    }
+
+    bool reusePartialPage() {
+        if constexpr (Page::packBlock) {
+            for (auto &page : pages) {
+                if (!page->full()) {
+                    available.push_back(page.get());
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    void grow() {
+        available.reserve(1);
+        // Small heaps benefit from returning transient pages as soon as
+        // they empty. For larger arenas use the system allocator's page cache.
+        // Share small allocations during startup and switch to full pages
+        // once the arena has filled several of them.
+        const bool smallPage = pages.empty() || (firstPages && pages.size() < smallPagesPerArena);
+        const auto capacity = Page::capacityFor(smallPage);
+        const auto bytes = Page::allocationSize(capacity);
+        auto *resource = pages.size() < 32 ? transientMemory() : std::pmr::new_delete_resource();
+        if (firstPages) {
+            if (smallPage && CellPagePool::accepts(bytes, Page::allocationAlignment))
+                resource = firstPages;
+            else if (auto *configured = firstPages->configuredResource())
+                resource = configured;
+        }
+        // If the allocator cannot provide a full page, fall back to
+        // any unused slots left aside by the last automatic sweep.
+        void *block;
+        try {
+            block = resource->allocate(bytes, Page::allocationAlignment);
+        } catch (const MemoryLimitExceeded &) {
+            if (reusePartialPage())
+                return;
+            throw;
+        } catch (const std::bad_alloc &) {
+            if (reusePartialPage())
+                return;
+            throw;
+        }
+        auto *storage = ::new (block) std::byte[bytes];
+        PagePtr page(std::construct_at(reinterpret_cast<Page *>(storage), resource,
+                                       storage + sizeof(Page), capacity));
+        pages.push_back(std::move(page));
+        available.push_back(pages.back().get());
     }
 
   public:
@@ -203,29 +255,8 @@ template<class T, bool markInPage = false> class CellArena {
     template<class... Args> T *make(Args &&...args) {
         static_assert(!Page::packBlock || sizeof(Page) + Page::maxSlots * sizeof(T) <= Page::blockBytes);
         static_assert(!markInPage || sizeof(Page) + Page::maxSlots * sizeof(T) <= compactPageAlignment);
-        if (available.empty()) {
-            available.reserve(1);
-            // Small heaps benefit from returning transient pages as soon as
-            // they empty. For larger arenas use the system allocator's page cache.
-            // Share small allocations during startup and switch to full pages
-            // once the arena has filled several of them.
-            const bool smallPage = pages.empty() || (firstPages && pages.size() < smallPagesPerArena);
-            const auto capacity = Page::capacityFor(smallPage);
-            const auto bytes = Page::allocationSize(capacity);
-            auto *resource = pages.size() < 32 ? transientMemory() : std::pmr::new_delete_resource();
-            if (firstPages) {
-                if (smallPage && CellPagePool::accepts(bytes, Page::allocationAlignment))
-                    resource = firstPages;
-                else if (auto *configured = firstPages->configuredResource())
-                    resource = configured;
-            }
-            auto *block = resource->allocate(bytes, Page::allocationAlignment);
-            auto *storage = ::new (block) std::byte[bytes];
-            PagePtr page(std::construct_at(reinterpret_cast<Page *>(storage), resource,
-                                           storage + sizeof(Page), capacity));
-            pages.push_back(std::move(page));
-            available.push_back(pages.back().get());
-        }
+        if (available.empty())
+            grow();
         auto *page = available.back();
         auto *cell = page->make(std::forward<Args>(args)...);
         if (page->full())
@@ -238,16 +269,27 @@ template<class T, bool markInPage = false> class CellArena {
         // An automatic sweep keeps one page ready for the next allocation.
         // A host requesting memory back should not keep idle pages per arena.
         bool keptEmpty = releaseEmpty;
-        std::erase_if(pages, [&](auto &page) {
+        Page *partial = nullptr;
+        const size_t released = std::erase_if(pages, [&](auto &page) {
             size_t survivors = page->sweep();
             if (!survivors && keptEmpty)
                 return true;
             keptEmpty |= !survivors;
             live += survivors;
-            if (!page->full())
+            if (!page->full()) {
                 available.push_back(page.get());
+                if (survivors)
+                    partial = page.get();
+            }
             return false;
         });
+        // When whole pages are turning over, keep the tail of the most
+        // recent batch separate from the next one. Otherwise each refresh
+        // leaves another mixed page that neither batch can fully release.
+        if constexpr (Page::packBlock) {
+            if (released && !releaseEmpty && live >= 1024 && partial)
+                std::erase(available, partial);
+        }
         return live;
     }
 };

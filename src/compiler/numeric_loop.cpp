@@ -292,6 +292,11 @@ class Builder {
             op = Stream::Push;
             base = expr.children[0]->children[0].get();
             value = expr.children[1].get();
+            if (method(*value, "shift", 0) && value->children[0]->children[0]->text == base->text) {
+                plan.base = place(*base);
+                plan.stream = Stream::Rotate;
+                return plan.base >= 0;
+            }
         } else if (expr.kind == K::Assign) {
             auto &l = *expr.children[0];
             auto &r = *expr.children[1];
@@ -488,8 +493,8 @@ class Builder {
         });
     }
 
-    // Only an unused, argument-free call can be collapsed. Resolve both
-    // occurrences of the receiver through the same lexical environment.
+    // The result of shift/pop can be discarded or added to a local.
+    // Resolve both occurrences of the array in the same environment.
     std::optional<NumericLoop> trimLoop(const Node &n) {
         const auto *test = n.children[0].get();
         const Node *bound = nullptr;
@@ -508,10 +513,16 @@ class Builder {
             body = body->children[0].get();
         if (body->kind != K::Expr)
             return {};
-        const auto &call = *body->children[0];
-        if (call.kind != K::Call || call.optional || call.children.size() != 1)
+        auto *call = body->children[0].get();
+        if (call->kind == K::Assign && call->text == "+=" && call->children[0]->kind == K::Name) {
+            plan.value = place(*call->children[0], true);
+            if (plan.value < 0 || plan.operands[plan.value].local.depth < 0)
+                return {};
+            call = call->children[1].get();
+        }
+        if (call->kind != K::Call || call->optional || call->children.size() != 1)
             return {};
-        const auto &method = *call.children[0];
+        const auto &method = *call->children[0];
         if (method.kind != K::Member || method.optional || method.children[0]->kind != K::Name ||
             method.children[0]->text != test->children[0]->text || method.children[1]->kind != K::String)
             return {};
@@ -520,7 +531,8 @@ class Builder {
             return {};
         plan.base = place(*test->children[0]);
         plan.limit = bound ? place(*bound) : operand({S::Constant}, false);
-        if (plan.base < 0 || plan.limit < 0 || plan.base == plan.limit)
+        if (plan.base < 0 || plan.limit < 0 || plan.base == plan.limit || plan.value == plan.base ||
+            plan.value == plan.limit)
             return {};
         plan.stream = name == "shift" ? NumericLoop::Stream::TrimFront : NumericLoop::Stream::TrimBack;
         return std::move(plan);

@@ -27,7 +27,7 @@ bool eraseShaped(Object *object, int offset) {
 }
 } // namespace
 Value Machine::text(std::string_view s) {
-    if (s.size() > 10 && std::ranges::all_of(s, [](unsigned char byte) { return byte < 128; }))
+    if (s.size() > 1 && std::ranges::all_of(s, [](unsigned char byte) { return byte < 128; }))
         return copyString(s);
     return string(utf16(s));
 }
@@ -44,11 +44,7 @@ Value Machine::stringValue(Value v) {
         auto convert = [&] {
             NumberTextBuffer buffer;
             const auto digits = numberText(value, buffer);
-            if (digits.size() <= FlatStringStorage<char16_t>::inlineCapacity)
-                return string(std::u16string(digits.begin(), digits.end()));
-            if (digits.size() >= 16)
-                heap.chargeStorage(digits.size());
-            return Value::stringReference(heap.makeString(digits));
+            return copyString(digits);
         };
         if (small) {
             const auto index = size_t(value);

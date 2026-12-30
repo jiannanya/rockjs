@@ -29,6 +29,10 @@ build/release/rockjs --std example.js
 
 `record_transform`、`record_reduce` 和 `array_predicates` 覆盖普通记录的单字段读取、数值归约和短路查找。只有能确认回调没有可观察副作用时才直接读取字段。遇到访问器、代理或需要调用用户代码的类型转换时，引擎按常规方式执行回调。`records` 测量宿主逐行访问，重复短字符串的 UTF-8 编码结果只在本次访问期间复用，宿主可移动或改写收到的字符串。
 
+`record_products`、`record_update` 和 `computed_writes` 覆盖逐行数值运算、写入及动态列名。`proxy_products` 和 `proxy_update` 使用共享处理器的代理记录。引擎在首次写入前检查整批记录的字段、可写性和代理转发行为。检查失败时，原循环仍从第一行开始，避免重复写入或触发额外的访问器调用。`queue_consume` 和 `queue_rotate` 分别覆盖队首消费和循环轮转。
+
+`repeated_labels` 和 `unicode_labels` 测量短文本拼接与回收。`json_descriptions`、`json_long_distinct` 和 `json_mixed_numbers` 分别测量长文本重复、长文本各不相同，以及多种数值混合的场景。短字符串缓存仅保留弱引用，显式回收会清空缓存。
+
 `-` 从标准输入读取源码。`scriptArgs[0]` 是脚本名，其余项依次对应命令行参数。`--check` 执行解析和字节码生成。CLI 支持导入 `std` 和 `os` 原生模块，`--std` 同时把两个模块的命名空间挂到全局对象上。宿主模块提供缓冲文件和文件描述符读写、格式化输出、文件元数据、符号链接、管道、环境变量、目录操作和定时器。POSIX 平台还支持文件描述符就绪回调。`std.evalScript` 支持顶层 `await`，`std.parseExtJSON` 接受扩展 JSON 格式，`std.exit` 可指定 CLI 的退出状态。语法错误和未捕获异常使进程以非零状态退出。
 
 `--strict` 以严格模式编译入口脚本。`--strip-source` 省去函数源码存储，`Function.prototype.toString()` 返回原生函数形式。`-I FILE` 或 `--include FILE` 可重复指定，在同一全局环境中按顺序执行这些脚本，再加载入口。`-q` 或 `--quit` 初始化引擎后直接退出。
@@ -115,7 +119,7 @@ c++ -pthread main.o build/release/librockjs_engine.a -o demo-c
 
 在 `rockjsc` 上使用 `--quickjs-compat` 会将兼容模式保存在映像中。入口脚本、模块、Worker 以及运行时的 `eval` 和 `Function` 采用同一模式。未指定该选项时仍使用标准模式。
 
-程序映像以 6 个 ASCII 字节 `rockjs` 开头，随后是类型标记 `P` 和版本字节 `0x01`。旧格式映像无法加载，请用当前版本的 `rockjsc` 从源码重新编译。
+程序映像以 6 个 ASCII 字节 `rockjs` 开头，随后是类型标记 `P` 和版本字节。运行时支持版本 `0x01` 和 `0x02`，两者分别使用一个和两个字节记录所需特性。只有包含记录求和、队列消费求和或轮转优化的映像才会使用版本 `0x02`。仅支持版本 `0x01` 的运行时会拒绝加载这些映像。部署新映像时需同步更新静态库。
 
 映像只供可信构建流程嵌入程序。版本和校验值可以发现意外损坏，运行库不会验证外部字节码的指令安全性。映像与 QuickJS 的字节码和 C 接口不兼容。
 
@@ -236,7 +240,7 @@ ctx.setGCThreshold(0);
 ```
 
 - `memoryLimit` 和 `setMemoryLimit(bytes)` 以字节为单位，传入 0 取消限额。新上限低于当前计费量时，调用抛出 `rockjs::MemoryLimitExceeded` 并保留原限额。所有 Realm 和子 Worker 共用所属 Context 的同一预算。一次性入口 `runWithOptions` 和 `checkWithOptions` 各自使用独立预算。
-- `gcThreshold` 和 `setGCThreshold(bytes)` 控制下一轮自动回收。引擎按对象和后备存储的分配压力估算，以 64 字节为单位向上取整，到达阈值后在安全点回收。0 恢复自适应策略。若连续两次回收后仍保留大量字符串，自动模式会增加下一轮分配预算。增量最多为 1,024 个计费单位（约 64 KiB），且不超过剩余额度的 1/64。计费单位用于调度回收，实际分配仍受内存上限约束。新 Worker 继承创建时的阈值，之后各堆独立回收。调整阈值不会修改内存限额。
+- `gcThreshold` 和 `setGCThreshold(bytes)` 控制下一轮自动回收。引擎按对象和后备存储的分配压力估算，以 64 字节为单位向上取整，到达阈值后在安全点回收。0 恢复自适应策略。自动模式按存活对象的数量、类型和剩余内存调整回收间隔。连续两次回收后仍保留大量字符串时，下一轮最多增加 2,048 个计费单位（约 128 KiB），且增量不超过剩余额度的 1/64。收紧内存上限会同步缩短过长的自动回收间隔，手动指定的回收阈值保持不变。计费单位用于调度回收，实际分配仍受内存上限约束。新 Worker 继承创建时的阈值，之后各堆独立回收。调整阈值不会修改内存限额。
 - 在宿主仅创建或读写值的循环中，引擎也会在外层操作入口检查回收阈值。回调重入时不会在构建对象的中途回收。显式调用 `collectGarbage()` 会释放短字符串和小整数转字符串的缓存，活跃脚本和宿主句柄仍持有的值保持有效。回调内的回收请求会推迟到下一个安全点。
 - 初始化、编译或运行时预算不足会抛出宿主异常 `rockjs::MemoryLimitExceeded`，脚本里的 `try/catch` 无法拦截。扩容失败保留原缓冲区及其内容。已执行的脚本副作用会保留，宿主可释放句柄、回收或提高限额后再执行。超限不会强制在分配现场执行 GC。底层分配器失败仍走原有的 `std::bad_alloc` 或相应内建函数的脚本错误路径。
 - `memoryUsage()` 在所属线程返回[内存快照](include/rockjs/memory_usage.hpp)。`allocatedBytes` 是当前计费字节，包含待回收对象及保留的堆页。`peakAllocatedBytes` 记录预算预留的历史峰值。`memoryLimit` 是当前上限。这三个值包含 Worker。`gcCount`、`gcThreshold`、`heap` 和程序记录计数描述当前引擎实例，堆容量与 CLI `--dump` 共用统计口径。

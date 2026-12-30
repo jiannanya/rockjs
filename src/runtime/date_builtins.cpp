@@ -62,7 +62,6 @@ Value Machine::formatDateValue(double milliseconds, DateFormat format) {
     double parsed;
     DateTextBuffer buffer;
     auto *value = heap.makeString(formatDate(milliseconds, format, buffer, &parsed, localTimePolicy(agent)));
-    heap.chargeStorage(value->ownedBackingBytes());
     // The emitted ISO and GMT forms contain an explicit time zone.
     if (!std::isnan(parsed))
         lastFormattedDate = {value, parsed};

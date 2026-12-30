@@ -1039,6 +1039,7 @@ class Machine {
     void printValues(std::span<const Value>);
     Value hostInspect(Value);
     std::string formatHost(std::span<const Value>);
+    String *lastHostAscii = nullptr;
     Value hostText(std::string_view);
     Value hostOwnedText(std::string &&);
     Value formatHostString(std::span<const Value>);
@@ -1404,6 +1405,7 @@ class Machine {
     bool runBigPolynomial(const NumericLoop &, Env *, uint64_t count);
     bool runGeneratorSum(const EnumerableSum &, Env *, Object *);
     bool runEnumerableSum(const EnumerableSum &, Env *, Value);
+    bool runRecordSum(const RecordSum &, Env *, Object *, Value &);
     std::string iteratorKeyName;
     struct PatternIteratorCache {
         uint64_t baseRevision = UINT64_MAX, arrayRevision = UINT64_MAX, iteratorRevision = UINT64_MAX, rootRevision = UINT64_MAX;
@@ -1611,8 +1613,6 @@ class Machine {
                 slot = Value::stringReference(heap.makeString(std::move(s)));
             return slot;
         }
-        if (s.size() >= 16)
-            heap.chargeStorage(s.capacity() * sizeof(char16_t));
         return Value::stringReference(heap.makeString(std::move(s)));
     }
     // A borrowed input needs one copy. Byte views here contain Latin-1,
@@ -1626,8 +1626,6 @@ class Machine {
         }
         if (text.size() > String::maxLength)
             error("RangeError", "invalid string length");
-        if (text.size() >= 16)
-            heap.chargeStorage(text.size() * sizeof(Char));
         return Value::stringReference(heap.makeString(text));
     }
     Value text(std::string_view s);
@@ -1636,8 +1634,6 @@ class Machine {
             error("RangeError", "invalid string length");
         if (bytes.empty() || (bytes.size() == 1 && uint8_t(bytes.front()) < 128))
             return text(bytes);
-        if (bytes.size() >= 16)
-            heap.chargeStorage(bytes.capacity());
         return Value::stringReference(heap.makeString(std::move(bytes)));
     }
     Value stringValue(Value);
@@ -1657,12 +1653,14 @@ class Machine {
         String *left = nullptr, *right = nullptr, *result = nullptr;
     };
     LookupCache<Concatenation, 256> concatenations{};
-    static constexpr size_t shortStringSweepLimit = 1024;
     std::vector<String *> shortStrings;
-    size_t shortStringCount = 0;
+    static constexpr size_t maxShortStrings = 4096;
+    uint32_t shortStringCount = 0;
+    bool reusedShortString = false;
     Value shortString(std::u16string_view);
     Value shortLatinString(std::string_view);
     template <class Char> Value internShortString(std::basic_string_view<Char>);
+    Value addString(Value, Value, const Code &, int &ip);
     Value concatenate(Value, Value);
     Value concatenateNumber(Value string, double number, bool suffix);
     Value big(BigInt &&n) {
@@ -1720,7 +1718,7 @@ class Machine {
         Value enumerable, configurable, value, writable, getter, setter;
     };
     struct ProxyTrap;
-    Object *numericProxyTarget(Object *, bool write);
+    Object *forwardingProxyTarget(Object *, bool write, bool allowGlobal = true);
     Value proxyBuiltin(Native, Object *, std::span<const Value>, bool);
     Value proxyCall(Object *, Value, std::span<const Value>, Object *newTarget);
     Value keyValue(const std::string &);

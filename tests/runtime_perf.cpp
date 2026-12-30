@@ -253,6 +253,73 @@ int main() {
         }
     )",
            "adjust()", 12507500);
+    constexpr auto invoice = R"(
+        const rows=Array.from({length:5000},(_,i)=>({id:i,price:3,amount:0}));
+        function total(){let n=0;for(const row of rows)n+=row.id*row.price;return n}
+        function compute(){
+            let n=0;
+            for(const row of rows) {row.amount=row.price*row.id;n+=row.amount}
+            return n+rows[4999].amount;
+        }
+    )";
+    script("record_products", invoice, "total()", 37492500);
+    script("record_update", invoice, "compute()", 37507497);
+    constexpr auto proxied = R"(
+        const handler={get(t,k){return t[k]},set(t,k,v){t[k]=v;return true}};
+        const rows=Array.from({length:5000},(_,id)=>new Proxy({id,unit:2,amount:0},handler));
+        function read(){let n=0;for(const r of rows)n+=r.id*r.unit;return n}
+        function write(){
+            let n=0;
+            for(const r of rows){r.amount=r.id+r.unit;n+=r.amount}
+            return n+rows[4999].amount;
+        }
+    )";
+    script("proxy_products", proxied, "read()", 24995000);
+    script("proxy_update", proxied, "write()", 12512501);
+    script("repeated_labels", R"(
+        let saved;
+        function make(){
+            const out=[];
+            for(let i=0;i<8192;i++) out.push("product-"+(i%1200)+"-available");
+            saved=out;
+            return saved[8191]==="product-991-available"?saved.length:0;
+        }
+    )",
+           "make()", 8192);
+    script("unicode_labels", R"(
+        let saved;
+        function make(){
+            const out=[];
+            for(let i=0;i<2000;i++) out.push("第"+i+"行 📝");
+            saved=out;
+            return saved[1999]==="第1999行 📝"?saved.length:0;
+        }
+    )",
+           "make()", 2000);
+    script("json_descriptions", R"(
+        const messages=Array.from({length:6},(_,i)=>"区域"+i+" / "+"最新的配送状态".repeat(25));
+        const input=JSON.stringify(Array.from({length:1500},(_,i)=>({id:i,details:messages[i%6]})));
+        let saved;
+        function read(){
+            saved=JSON.parse(input);
+            return saved[1499].details===messages[5] ? saved.length+saved[250].id : 0;
+        }
+    )",
+           "read()", 1750);
+    script("json_long_distinct", R"(
+        const input=JSON.stringify(Array.from({length:1200},(_,i)=>"item"+i+" text".repeat(32)));
+        function read(){
+            const rows=JSON.parse(input);
+            return rows.length+(rows[1199].startsWith("item1199 ")?1:0);
+        }
+    )",
+           "read()", 1201);
+    script("json_mixed_numbers", R"(
+        const items=Array.from({length:8192},(_,i)=>i%23?i*10003-300000:i/4);
+        const text=JSON.stringify(items);
+        function encode(){return JSON.stringify(items)===text?items.length:0}
+    )",
+           "encode()", 8192);
     script("labels", R"(
         let tags;
         function refresh() {

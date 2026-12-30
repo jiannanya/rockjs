@@ -8,7 +8,9 @@ class AllocationTrace;
 // Cell allocations and separately allocated backing stores consume a shared
 // budget. Reclamation happens at the VM's next root-safe collection point.
 class AllocationBudget {
-    size_t remaining = 1024;
+    // Start with the same allowance as a collection with no survivors.
+    static constexpr size_t initialAllowance = 512;
+    size_t remaining = initialAllowance;
     AllocationTrace *trace = nullptr;
     bool smallHeap = true;
     bool requested = false;
@@ -24,8 +26,18 @@ class AllocationBudget {
     void setGCThreshold(size_t bytes) noexcept {
         threshold = bytes;
         smallHeap = true;
-        if (!requested)
-            remaining = bytes ? bytes / 64 + (bytes % 64 != 0) : 1024;
+        if (!requested) {
+            remaining = bytes ? bytes / 64 + (bytes % 64 != 0) : initialAllowance;
+            limitToHeadroom();
+        }
+    }
+    void limitToHeadroom() {
+        if (!threshold && owner) {
+            // Leave room for arena pages and external buffers between safe
+            // points. Keep a minimum interval so a nearly full live graph
+            // does not request a full trace on every allocation.
+            remaining = std::min(remaining, std::max<size_t>(128, owner->headroom() / 128));
+        }
     }
     void setAllocationTrace(AllocationTrace *observer) noexcept { trace = observer; }
     AllocationTrace *allocationTrace() const noexcept { return trace; }
@@ -49,13 +61,12 @@ class AllocationBudget {
             return;
         }
         smallHeap = live < 1536;
+        const bool dense = arenaObjects > live - live / 4;
         // Reuse small heaps before transient objects fill additional allocator pages.
         // Increase the allowance gradually while the live graph remains small.
         if (smallHeap) {
-            remaining = std::max<size_t>(512, live / 2 + 384);
-            return;
-        }
-        if (live >= 2048 && liveStrings > live / 2) {
+            remaining = std::max(initialAllowance, live / 2 + 384);
+        } else if (live >= 2048 && liveStrings > live / 2) {
             remaining = std::max<size_t>(512, live / 18);
             // A large surviving string graph is costly to trace for every
             // handful of temporary ropes. Back off only if it persists across
@@ -65,14 +76,17 @@ class AllocationBudget {
                 const size_t extra = std::min<size_t>(2048, live / 5);
                 remaining += owner ? std::min(extra, owner->headroom() / 4096) : extra;
             }
-        } else if (live >= 8192) {
-            // Give dense graphs of arena objects more time between full traces.
-            // Separately allocated storage still consumes its own part of the budget.
+        } else if (live >= (dense ? 4096u : 8192u)) {
+            // An allocation in a graph of ordinary records typically
+            // consumes a full cell, even when several fields share a
+            // single string. Avoid growing a second graph before sweeping.
             const size_t compact = std::min<size_t>(live, 65536);
-            const size_t allowance = arenaObjects > live - live / 4 ? compact / 2 : compact / 5;
-            remaining = live - compact + std::max<size_t>(1536, allowance);
+            const size_t allowance =
+                dense ? std::max<size_t>(3072, compact / 3) : std::max<size_t>(1536, compact / 5);
+            remaining = live - compact + allowance;
         } else
-            remaining = std::max<size_t>(2048, live * 2) - live;
+            remaining = live;
+        limitToHeadroom();
     }
     bool due() const {
         return !remaining;

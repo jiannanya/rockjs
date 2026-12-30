@@ -152,6 +152,7 @@ struct String final {
     // Form and the cached hash share one word in the string arena.
     Form form : 3;
     uint32_t latin1Known : 1 = false;
+    mutable uint32_t asciiKnown : 1 = false;
     uint32_t cachedHash : 27 = 0;
     static constexpr uint32_t hashMask = (uint32_t(1) << 27) - 1;
 
@@ -319,6 +320,7 @@ class Heap {
     CellPagePool firstPages;
     CellArena<Object> objects{&firstPages};
     StringArena strings{&firstPages};
+    String *accountFlatString(String *);
     WordIntegerArena integerWords{&firstPages};
     CellArena<FourLimbInteger> integerFourLimbs{&firstPages};
     CellArena<NineLimbInteger> integerNineLimbs{&firstPages};
@@ -566,6 +568,7 @@ struct ShapeBudget {
 // Shapes describe insertion-ordered ordinary string properties shared by many objects.
 struct Shape {
     static constexpr unsigned maxFields = 32;
+    static constexpr size_t maxKeyBytes = 128;
     Shape *parent = nullptr;
     std::string key;
     uint64_t fingerprint = 0;

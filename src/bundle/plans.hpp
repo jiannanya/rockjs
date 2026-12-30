@@ -28,7 +28,26 @@ inline void record(Archive &a, CountLoop &v) {
     a(v.index, v.limit, v.fixedLimit, v.direction, v.inclusive, v.stepInTest, v.postfix, v.truncateArray,
       v.callReceiver, v.discardedMethod);
 }
-inline void record(Archive &a, EnumerableSum &v) { a(v.source, v.item, v.total, v.keys, v.lexical); }
+inline void record(Archive &a, RecordSum::Field &v) {
+    a(v.binding, v.name, v.index);
+}
+inline void record(Archive &a, EnumerableSum &v) {
+    // Keep the original boolean wire values for value/key iteration.
+    // Earlier decoders reject a third value before reading a record plan.
+    uint8_t kind = v.record ? 2 : uint8_t(v.keys);
+    a(v.source, v.item, v.total, kind, v.lexical);
+    if (kind > 2)
+        throw std::runtime_error("invalid enumeration kind");
+    v.keys = kind == 1;
+    if (kind == 2) {
+        if (a.reading())
+            v.record = std::make_unique<RecordSum>();
+        auto &r = *v.record;
+        a(r.op, r.left, r.right, r.store);
+        if (r.op > RecordSum::Op::Divide || !v.lexical)
+            throw std::runtime_error("invalid record reduction");
+    }
+}
 inline void record(Archive &a, CollectionLoop &v) {
     a(v.action, v.key, v.insert, v.index, v.receiver, v.bound, v.source, v.total, v.resetConstructor, v.callback,
       v.valueOffset, v.indexMask, v.literalBound, v.insertValue, v.literalValueOffset, v.inclusive, v.arrayLengthBound);

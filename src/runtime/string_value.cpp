@@ -2,13 +2,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <type_traits>
 
 namespace rockjs {
 namespace {
 bool useLatin(std::u16string_view text) {
-    return text.size() > FlatStringStorage<char16_t>::inlineCapacity &&
-           std::all_of(text.begin(), text.end(), [](char16_t ch) { return ch <= 255; });
+    return text.size() > FlatStringStorage<char16_t>::inlineCapacity && canNarrowToLatin1(text);
 }
 
 template <class Left, class Right>
@@ -79,10 +79,13 @@ std::string_view String::retainLatin1(std::string &scratch) {
 }
 std::optional<std::string_view> String::asciiView() const {
     auto view = latin1View();
-    if (view && (form == Form::BorrowedAscii ||
+    if (view && (asciiKnown || form == Form::BorrowedAscii ||
                  (form == Form::Slice && slice.base->form == Form::BorrowedAscii) ||
-                 std::all_of(view->begin(), view->end(), [](unsigned char c) { return c < 128; })))
+                 std::all_of(view->begin(), view->end(), [](unsigned char c) { return c < 128; }))) {
+        if (!asciiKnown)
+            asciiKnown = true;
         return view;
+    }
     return {};
 }
 void String::ensureBacking() {
@@ -161,15 +164,18 @@ void String::copyRange(size_t offset, size_t count, char16_t *out) {
 bool String::equals(std::u16string_view other) {
     if (length != other.size())
         return false;
-    if (auto view = flatLatin())
+    if (auto view = latin1View())
         return std::equal(view->begin(), view->end(), other.begin(),
                           [](unsigned char a, char16_t b) { return a == b; });
-    return view() == other;
+    // UTF-16 equality needs no lexicographical ordering. Compare the
+    // underlying code units in bulk, including any embedded nulls.
+    const auto units = form == Form::Wide ? wide.view(length) : view();
+    return !length || std::memcmp(units.data(), other.data(), length * sizeof(char16_t)) == 0;
 }
 bool String::equals(std::string_view other) {
     if (length != other.size())
         return false;
-    if (auto narrow = flatLatin())
+    if (auto narrow = latin1View())
         return *narrow == other;
     return std::ranges::equal(view(), other,
                               [](char16_t a, unsigned char b) { return a == b; });
@@ -326,27 +332,28 @@ template <class Char> Value Machine::internShortString(std::basic_string_view<Ch
     if (text.size() == 1)
         return string(std::u16string(1, static_cast<std::make_unsigned_t<Char>>(text.front())));
     if (shortStrings.empty() ||
-        (shortStringCount * 4 >= shortStrings.size() * 3 && shortStrings.size() < 4096)) {
+        (shortStringCount * 4 >= shortStrings.size() * 3 && shortStrings.size() < maxShortStrings)) {
         // A weak cache can discard its old entries on growth without widening compact strings.
         shortStrings.assign(shortStrings.empty() ? 128 : shortStrings.size() * 2, nullptr);
         shortStringCount = 0;
     }
-    size_t mask = shortStrings.size() - 1;
-    size_t first = std::hash<std::basic_string_view<Char>>{}(text) & mask;
+    // A collection can leave a hole before a live entry. Search past
+    // holes for repeated labels, but keep misses cheap in a unique stream.
+    const auto mask = shortStrings.size() - 1;
+    const auto first = std::hash<std::basic_string_view<Char>>{}(text)&mask;
     size_t slot = first;
     bool haveRoom = false;
     for (size_t probe = 0; probe < 4; ++probe) {
         size_t index = (first + probe) & mask;
-        auto *entry = shortStrings[index];
-        if (entry) {
-            if (entry->equals(text))
+        if (auto *entry = shortStrings[index]) {
+            if (entry->length == text.size() && entry->equals(text)) {
+                reusedShortString = true;
                 return Value::stringReference(entry);
+            }
         } else if (!haveRoom) {
-            slot = index;
             haveRoom = true;
-            // Large tables are cleared wholesale during collection. Unlike
-            // the small tables they cannot have holes in a probe chain.
-            if (shortStrings.size() > shortStringSweepLimit)
+            slot = index;
+            if (!reusedShortString && shortStrings.size() == maxShortStrings)
                 break;
         }
     }
@@ -385,6 +392,49 @@ Value Machine::sliceString(Value source, size_t first, size_t count, std::u16str
     }
     base->ensureBacking();
     return Value::stringReference(heap.makeString(base, first, count));
+}
+
+// A primitive addition immediately followed by "+ literal" can write its
+// short result once. The instruction stream stays intact for branches into
+// the second addition. Object conversions always take the ordinary path.
+Value Machine::addString(Value left, Value right, const Code &code, int &ip) {
+    const auto &ops = code.instructions;
+    if (size_t(ip) + 1 < ops.size() && ops[ip].op == Op::String && ops[ip + 1].op == Op::Add && !stats &&
+        !stopAgent) {
+        constexpr size_t capacity = 96;
+        auto *prefix = left.stringCell();
+        auto *middle = right.is(Tag::String) ? right.stringCell() : nullptr;
+        const size_t size = prefix->length + (middle ? middle->length : 0);
+        if (size <= capacity && program.strings[ops[ip].a].size() <= capacity) {
+            auto *suffix = literal(ops[ip].a).stringCell();
+            NumberTextBuffer decimal;
+            auto digits = middle ? std::string_view{} : numberText(right.asNumber(), decimal);
+            const auto length = size + digits.size() + suffix->length;
+            if (length <= capacity) {
+                ip += 2;
+                const auto a = prefix->latin1View();
+                const auto b = middle ? middle->latin1View() : std::optional(digits);
+                const auto c = suffix->latin1View();
+                if (a && b && c) {
+                    char out[capacity];
+                    auto *p = std::copy(a->begin(), a->end(), out);
+                    p = std::copy(b->begin(), b->end(), p);
+                    std::copy(c->begin(), c->end(), p);
+                    return shortLatinString({out, length});
+                }
+                char16_t out[capacity];
+                prefix->copyRange(0, prefix->length, out);
+                if (middle)
+                    middle->copyRange(0, middle->length, out + prefix->length);
+                else
+                    std::copy(digits.begin(), digits.end(), out + prefix->length);
+                suffix->copyRange(0, suffix->length, out + length - suffix->length);
+                return shortString({out, length});
+            }
+        }
+    }
+    return right.is(Tag::String) ? concatenate(left, right)
+                                 : concatenateNumber(left, right.asNumber(), true);
 }
 
 Value Machine::concatenate(Value a, Value b) {

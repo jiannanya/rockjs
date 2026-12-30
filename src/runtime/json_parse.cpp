@@ -158,12 +158,28 @@ template <bool extended = false, class Char = char16_t> class Reader {
     };
     static constexpr size_t transitionCount = 8;
     std::array<Transition, transitionCount> transitions{};
+    // Reuse these slots between records. Only nested values need to
+    // save the pending fields of an enclosing object.
+    std::array<Value, transitionCount> fieldsBuffer;
     std::array<String *, 32> strings{};
-    View lastEscaped;
+    View lastSpelling;
     String *lastDecoded = nullptr;
     std::u16string decoded;
     char16_t peek() {
         return i < s.size() ? unit(s[i]) : 0;
+    }
+    bool matchesSpelling(View spelling) const {
+        if (spelling.size() > s.size() - i)
+            return false;
+        const auto bytes = spelling.size() * sizeof(Char);
+        const auto *a = reinterpret_cast<const char *>(s.data() + i);
+        const auto *b = reinterpret_cast<const char *>(spelling.data());
+        // The two overlapping words cover a short key and its colon.
+        if (bytes >= 4 && bytes <= 8)
+            return std::memcmp(a, b, 4) == 0 && std::memcmp(a + bytes - 4, b + bytes - 4, 4) == 0;
+        if (bytes > 8 && bytes <= 16)
+            return std::memcmp(a, b, 8) == 0 && std::memcmp(a + bytes - 8, b + bytes - 8, 8) == 0;
+        return std::memcmp(a, b, bytes) == 0;
     }
     bool take(char16_t c) {
         if (i == s.size() || unit(s[i]) != c)
@@ -271,15 +287,16 @@ template <bool extended = false, class Char = char16_t> class Reader {
         const auto start = i;
         // Check whole runs without a branch per code unit. Stop before a
         // special character, then let the scalar loop handle the boundary.
-        while (s.size() - i >= 8) {
+        constexpr size_t width = 16 / sizeof(Char);
+        while (s.size() - i >= width) {
             bool special = false;
-            for (size_t j = 0; j < 8; ++j) {
+            for (size_t j = 0; j < width; ++j) {
                 const auto c = unit(s[i + j]);
                 special |= c < 32 || c == '\\' || c == delimiter;
             }
             if (special)
                 break;
-            i += 8;
+            i += width;
         }
         while (i < s.size() && unit(s[i]) >= 32 && s[i] != '\\') {
             if (unit(s[i++]) == delimiter)
@@ -425,14 +442,17 @@ template <bool extended = false, class Char = char16_t> class Reader {
             // Collect a run of cached shape extensions before allocating
             // storage. Flush on any miss so duplicate keys and dictionary
             // transitions see exactly the fields parsed so far.
-            std::array<Value, transitionCount> pending;
             Shape *layout = nullptr;
             auto flush = [&] {
                 if (!layout)
                     return;
                 const auto offset = o->elements.size();
-                o->elements.append(allocations,
-                                   std::span(pending).subspan(offset, layout->size - offset));
+                if (!offset)
+                    o->elements.assign(allocations, fieldsBuffer.data(),
+                                       fieldsBuffer.data() + layout->size);
+                else
+                    o->elements.append(allocations,
+                                       std::span(fieldsBuffer).subspan(offset, layout->size - offset));
                 o->setShape(layout);
                 o->indexedFields |= layout->indexed;
                 layout = nullptr;
@@ -443,25 +463,30 @@ template <bool extended = false, class Char = char16_t> class Reader {
                 auto *slot = !fields && before && before->size < transitions.size()
                                  ? &transitions[before->size]
                                  : nullptr;
-                // Cache an actual shape extension, never an overwrite. The
-                // spelling includes both quotes, so prefix matches are safe.
+                // Cache an actual shape extension, never an overwrite.
+                // The matched token includes its quotes and the colon.
                 if (slot && slot->next && slot->next->parent == before &&
-                    s.substr(i, slot->spelling.size()) == slot->spelling) {
+                    matchesSpelling(slot->spelling)) {
                     auto *next = slot->next;
                     i += slot->spelling.size();
                     space();
-                    if (!take(':'))
-                        fail(Expected::Colon);
-                    pending[before->size] = value(depth + 1, nullptr); // can replace the slot
-                    layout = next;
+                    const auto start = peek();
+                    if (start == '{' || start == '[' || depth == 63) {
+                        const auto saved = fieldsBuffer;
+                        const auto child = value(depth + 1, nullptr);
+                        fieldsBuffer = saved;
+                        fieldsBuffer[before->size] = child;
+                    } else
+                        fieldsBuffer[before->size] = readLeaf();
+                    layout = next; // nested values can replace the slot
                 } else {
                     flush();
                     const auto first = i;
                     auto key = propertyName();
-                    const auto spelling = s.substr(first, i - first);
                     space();
                     if (!take(':'))
                         fail(Expected::Colon);
+                    const auto spelling = s.substr(first, i - first);
                     auto *child = fields ? fields->assign(key, records->keepFirst) : nullptr;
                     o->define(key, value(depth + 1, child));
                     if (slot && o->shape() && o->shape()->parent == before &&
@@ -576,7 +601,7 @@ template <bool extended = false, class Char = char16_t> class Reader {
         }
     }
     template <class Unit> Value leafString(std::basic_string_view<Unit> text) {
-        if (text.size() < 2 || text.size() > 128)
+        if (text.size() < 2)
             return vm.copyString(text);
         // Sample the interior and suffix too. Common prefixes, separators
         // and unit suffixes otherwise evict all but one label in a column.
@@ -585,6 +610,13 @@ template <bool extended = false, class Char = char16_t> class Reader {
             uint32_t suffix;
             std::memcpy(&suffix, text.data() + text.size() - 4, sizeof(suffix));
             hash += (suffix * UINT32_C(2654435761)) >> 24;
+            if (text.size() > 128) {
+                // Descriptions often share a long tail and differ near
+                // the start. Reuse this parse's bounded table for them.
+                uint32_t prefix;
+                std::memcpy(&prefix, text.data() + 2, sizeof(prefix));
+                hash += (prefix * UINT32_C(2654435761)) >> 24;
+            }
         } else {
             hash += unit(text.back());
         }
@@ -599,14 +631,14 @@ template <bool extended = false, class Char = char16_t> class Reader {
         if (isQuoted()) {
             // Match the complete spelling including both delimiters. Only
             // the input view, never the reusable decoding buffer, is stable.
-            if (lastDecoded && s.substr(i).starts_with(lastEscaped)) {
-                i += lastEscaped.size();
+            if (lastDecoded && matchesSpelling(lastSpelling)) {
+                i += lastSpelling.size();
                 return Value::stringReference(lastDecoded);
             }
             const size_t start = i;
             auto value = quoted([&](auto text) { return leafString(text); });
-            if (i - start > size_t(value.stringCell()->length) + 2) {
-                lastEscaped = s.substr(start, i - start);
+            if (i - start > size_t(value.stringCell()->length) + 2 || i - start > 130) {
+                lastSpelling = s.substr(start, i - start);
                 lastDecoded = value.stringCell();
             }
             return value;

@@ -7,6 +7,13 @@
 namespace rockjs {
 inline bool isHostAscii(std::string_view bytes) {
     constexpr uint64_t highBits = UINT64_C(0x8080808080808080);
+    while (bytes.size() >= 4 * sizeof(uint64_t)) {
+        uint64_t words[4];
+        std::memcpy(words, bytes.data(), sizeof(words));
+        if ((words[0] | words[1] | words[2] | words[3]) & highBits)
+            return false;
+        bytes.remove_prefix(sizeof(words));
+    }
     while (bytes.size() >= sizeof(uint64_t)) {
         uint64_t word;
         std::memcpy(&word, bytes.data(), sizeof(word));

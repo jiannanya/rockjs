@@ -3,8 +3,10 @@
 #include "vm/machine.hpp"
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <charconv>
 #include <cmath>
+#include <cstring>
 #include <iterator>
 #include <new>
 #include <stdexcept>
@@ -22,12 +24,42 @@ Tag boxedType(Value value) {
                : Tag::Empty;
 }
 
-void appendJsonNumber(StringBuilder &out, double value) {
+// The caller provides at least eleven bytes. Emit common short integer
+// spellings in pairs and leave longer values to the standard formatter.
+char *writeInteger(char *out, int32_t value) {
+    if (uint32_t(value) >= 10000)
+        return std::to_chars(out, out + 11, value).ptr;
+    static constexpr auto pairs = [] {
+        std::array<char, 200> digits{};
+        for (int i = 0; i < 100; ++i) {
+            digits[2 * i] = char('0' + i / 10);
+            digits[2 * i + 1] = char('0' + i % 10);
+        }
+        return digits;
+    }();
+    if (value < 10) {
+        *out++ = char('0' + value);
+        return out;
+    }
+    if (value >= 100) {
+        if (value < 1000)
+            *out++ = char('0' + value / 100);
+        else {
+            std::memcpy(out, pairs.data() + 2 * (value / 100), 2);
+            out += 2;
+        }
+        value %= 100;
+    }
+    std::memcpy(out, pairs.data() + 2 * value, 2);
+    return out + 2;
+}
+
+void appendJsonNumber(auto &out, double value) {
     if (!std::isfinite(value)) {
         out += "null";
     } else if (value >= INT32_MIN && value <= INT32_MAX && std::trunc(value) == value) {
         char digits[12];
-        auto end = std::to_chars(digits, digits + sizeof(digits), int32_t(value)).ptr;
+        auto end = writeInteger(digits, int32_t(value));
         out += std::string_view(digits, end);
     } else {
         NumberTextBuffer buffer;
@@ -67,7 +99,7 @@ void appendJsonNumbers(StringBuilder &out, std::span<const Value> values) {
                 next = chunk;
             }
             *next++ = ',';
-            next = std::to_chars(next, std::end(chunk), int32_t(number)).ptr;
+            next = writeInteger(next, int32_t(number));
         } else {
             if (next != chunk) {
                 out += std::string_view(chunk, next);
@@ -81,7 +113,7 @@ void appendJsonNumbers(StringBuilder &out, std::span<const Value> values) {
         out += std::string_view(chunk, next);
 }
 
-template <class Char> void appendQuoted(StringBuilder &out, std::basic_string_view<Char> s) {
+template <class Char> void appendQuoted(auto &out, std::basic_string_view<Char> s) {
     out += u'"';
     static constexpr char16_t hex[] = u"0123456789abcdef";
     // Emit whole runs, including valid surrogate pairs, without widening
@@ -135,11 +167,11 @@ template <class Char> void appendQuoted(StringBuilder &out, std::basic_string_vi
     out += u'"';
 }
 
-void appendQuoted(StringBuilder &out, const std::u16string &text) {
+void appendQuoted(auto &out, const std::u16string &text) {
     appendQuoted(out, std::u16string_view(text));
 }
 
-bool appendPrimitive(StringBuilder &out, Value value) {
+bool appendPrimitive(auto &out, Value value) {
     switch (value.tag()) {
     case Tag::String: {
         auto *string = value.stringCell();
@@ -165,7 +197,7 @@ bool appendPrimitive(StringBuilder &out, Value value) {
     }
 }
 
-void appendRaw(StringBuilder &out, Value value) {
+void appendRaw(auto &out, Value value) {
     std::u16string scratch;
     const auto &source = value.object()->findProperty("rawJSON")->data();
     out += source.stringCell()->view(scratch);
@@ -175,12 +207,65 @@ bool omitted(Value value) {
     return value.is(Tag::Undefined) || value.is(Tag::Empty) || value.is(Tag::Symbol);
 }
 
+// Group the many short fragments of a record before growing the result.
+// The scratch space belongs to the traversal, not to each recursive call.
+// Large spans and blocks of formatted numbers go straight to the builder.
+class JsonBuffer {
+    StringBuilder text;
+    std::array<char16_t, 256> chunk;
+    size_t used = 0;
+
+  public:
+    size_t size() const {
+        return text.size() + used;
+    }
+    StringBuilder &flush() {
+        if (used) {
+            text += std::u16string_view(chunk.data(), used);
+            used = 0;
+        }
+        return text;
+    }
+    void operator+=(char16_t c) {
+        if (used == chunk.size())
+            flush();
+        chunk[used++] = c;
+    }
+    void operator+=(std::string_view bytes) {
+        if (bytes.size() > chunk.size() - used) {
+            flush() += bytes;
+            return;
+        }
+        std::transform(bytes.begin(), bytes.end(), chunk.data() + used,
+                       [](unsigned char c) { return char16_t(c); });
+        used += bytes.size();
+    }
+    void operator+=(std::u16string_view units) {
+        if (units.size() > chunk.size() - used) {
+            flush() += units;
+            return;
+        }
+        std::copy(units.begin(), units.end(), chunk.data() + used);
+        used += units.size();
+    }
+    void appendPrevious(size_t offset, size_t length) {
+        if (offset >= text.size() && length <= chunk.size() - used) {
+            const auto start = offset - text.size();
+            assert(start + length <= used);
+            std::copy_n(chunk.data() + start, length, chunk.data() + used);
+            used += length;
+        } else {
+            flush().appendPrevious(offset, length);
+        }
+    }
+};
+
 // A quick traversal can read shape slots and packed arrays directly. All
 // failed guards return to the full serializer before any script runs.
 class PlainJsonWriter {
     Object *objectPrototype, *arrayPrototype;
     std::array<Object *, 32> ancestors;
-    StringBuilder output;
+    JsonBuffer output;
 
     // Compile one repeated set of simple keys for this traversal. The
     // plan is immutable once published, even across recursive calls.
@@ -246,7 +331,7 @@ class PlainJsonWriter {
             const auto elements = object->elements.view();
             if (elements.size() >= numberArrayReserveThreshold &&
                 std::ranges::all_of(elements, [](Value item) { return item.is(Tag::Number); })) {
-                appendJsonNumbers(output, elements);
+                appendJsonNumbers(output.flush(), elements);
                 output += u']';
                 return true;
             }
@@ -267,16 +352,23 @@ class PlainJsonWriter {
                 // Estimate from the first records only for a large root
                 // array. Leave room for growing numeric IDs, with a hard
                 // cap on speculative capacity.
-                if (written == 64 && !depth && elements.size() >= 256 && item.is(Tag::Object) &&
-                    item.object()->shape()) {
+                if (written == 64 && !depth && elements.size() >= 256) {
                     constexpr size_t maxHint = 1024 * 1024;
-                    const size_t average = output.size() / written + 4;
-                    if (elements.size() <= maxHint / average &&
-                        std::ranges::all_of(elements.first(written),
-                                            [shape = item.object()->shape()](Value v) {
-                                                return v.is(Tag::Object) && v.object()->shape() == shape;
-                                            }))
-                        output.reserveHint(elements.size() * average);
+                    const auto sample = elements.first(written);
+                    if (item.is(Tag::Object) && item.object()->shape()) {
+                        const size_t average = output.size() / written + 4;
+                        if (elements.size() <= maxHint / average &&
+                            std::ranges::all_of(sample, [shape = item.object()->shape()](Value v) {
+                                return v.is(Tag::Object) && v.object()->shape() == shape;
+                            }))
+                            output.flush().reserveHint(elements.size() * average);
+                    } else if (std::ranges::all_of(sample, [](Value v) {
+                                   return !v.is(Tag::Object) && !v.is(Tag::Number);
+                               })) {
+                        const size_t blocks = 1 + (elements.size() - 1) / written;
+                        if (output.size() < maxHint / blocks)
+                            output.flush().reserveHint(output.size() * blocks + 1);
+                    }
                 }
             }
             output += u']';
@@ -340,7 +432,7 @@ class PlainJsonWriter {
     std::optional<StringBuilder> run(Value root) {
         if (!write(root, 0))
             return {};
-        return std::move(output);
+        return std::move(output.flush());
     }
 };
 } // namespace

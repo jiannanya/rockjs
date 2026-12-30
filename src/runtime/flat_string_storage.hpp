@@ -12,6 +12,21 @@
 #include <utility>
 
 namespace rockjs {
+// Test a block of code units together. Stop at the first wide block so
+// an early non-Latin character avoids scanning the rest of a long string.
+inline bool canNarrowToLatin1(std::u16string_view text) {
+    constexpr size_t block = 16;
+    while (text.size() >= block) {
+        char16_t units = 0;
+        for (size_t i = 0; i < block; ++i)
+            units |= text[i];
+        if (units > 255)
+            return false;
+        text.remove_prefix(block);
+    }
+    return std::all_of(text.begin(), text.end(), [](char16_t c) { return c <= 255; });
+}
+
 // The owning String supplies its immutable length and releases the backing
 // before it changes representation. Medium strings need only an exact-size
 // buffer. Keep the string object for large values to transfer an existing buffer.

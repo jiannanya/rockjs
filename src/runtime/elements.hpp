@@ -116,6 +116,9 @@ class DenseElements {
     bool empty() const {
         return !length;
     }
+    bool hasSpareCapacity() const {
+        return length < capacity;
+    }
     bool borrowed() const {
         return capacity == 0;
     }
@@ -152,7 +155,7 @@ class DenseElements {
     // incremental appends pay for a reallocation after every resize.
     void trimExcess() {
         const auto total = storageCapacity();
-        if (total >= 1024 && total - length > length / 4)
+        if (total >= 1024 && total - length > length / 16)
             shrink(length);
     }
     void clear() {

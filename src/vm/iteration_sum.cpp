@@ -1,5 +1,8 @@
+#include "platform/stack_budget.hpp"
+#include "runtime/object_payload.hpp"
 #include "runtime/typed_array.hpp"
 #include "vm/machine.hpp"
+#include <algorithm>
 #include <cstring>
 
 namespace rockjs {
@@ -106,6 +109,110 @@ bool Machine::runGeneratorSum(const EnumerableSum &plan, Env *env, Object *recor
     return true;
 }
 
+bool Machine::runRecordSum(const RecordSum &plan, Env *env, Object *array, Value &total) {
+    using Op = RecordSum::Op;
+    if (stopAgent || program.quickJSCompatibility || heap.due() || hasMultipleRealms ||
+        frames.size() >= stackProbeDepth || protectedDepth >= int(stackProbeDepth) ||
+        (stackBudget && stackBudget->exhausted()) || array->flavor != Flavor::Array ||
+        array->indexedFields || array->length < 8 || array->length != array->elements.size() ||
+        !total.is(Tag::Number) || (plan.store && total.needsTracing()) || !standardArrayIterator(array))
+        return false;
+    const auto rows = array->elements.view();
+    if (!rows[0].is(Tag::Object))
+        return false;
+    auto *first = rows[0].object();
+    const bool proxies = first->flavor == Flavor::Proxy;
+    Value handler;
+    if (proxies) {
+        // A shared handler needs one proof per loop. A write could
+        // invalidate a global used by a wrapper around Reflect.get, so
+        // accept only a direct forwarding read when also storing.
+        handler = payload<ProxyObject>(first).handler;
+        if (plan.store && !forwardingProxyTarget(first, true))
+            return false;
+        first = forwardingProxyTarget(first, false, !plan.store);
+        if (!first)
+            return false;
+    }
+    const auto *shape = first->shape();
+    if (!shape || shape->indexed)
+        return false;
+    auto resolve = [&](const RecordSum::Field &field) -> int {
+        if (field.name >= 0)
+            return shape->find(program.strings[field.name]);
+        auto *binding = loopBinding(env, field.binding);
+        if (!binding || binding == &total)
+            return -1;
+        auto key = *binding;
+        if (field.index >= 0) {
+            if (!key.is(Tag::Object) || key.object()->flavor != Flavor::Array ||
+                key.object()->indexedFields || size_t(field.index) >= key.object()->elements.size())
+                return -1;
+            key = key.object()->elements[field.index];
+        }
+        return key.is(Tag::String) ? computedOffset(shape, key.stringCell()) : -1;
+    };
+    const int left = resolve(plan.left);
+    const int right = plan.op == Op::Read ? left : resolve(plan.right);
+    const int dest = plan.store ? resolve(*plan.store) : -1;
+    if (left < 0 || right < 0 || (plan.store && (dest < 0 || !shape->writable(dest))))
+        return false;
+
+    auto target = [&](Value row) {
+        return proxies ? payload<ProxyObject>(row.object()).target.object() : row.object();
+    };
+    auto valid = [&](Value row) {
+        if (!row.is(Tag::Object))
+            return false;
+        if (proxies && (row.object()->flavor != Flavor::Proxy ||
+                        !Value::sameRepresentation(payload<ProxyObject>(row.object()).handler, handler)))
+            return false;
+        auto *o = target(row);
+        if (proxies && o == handler.object())
+            return false;
+        if (o == global || o->flavor != Flavor::Plain || o->shape() != shape || o->primitiveWrapper)
+            return false;
+        const auto a = o->elements[left], b = o->elements[right];
+        // A write must neither detach shared storage nor allocate a new
+        // boxed NaN payload in the middle of a partially committed loop.
+        return a.is(Tag::Number) && b.is(Tag::Number) &&
+               (dest < 0 || (!o->elements.borrowed() && !a.needsTracing() && !b.needsTracing()));
+    };
+    // A late miss must run the original loop, including getters, coercions
+    // and iterator closing. Validate all stores before the first write and
+    // read the current operands again for repeated references to a row.
+    if (dest >= 0 && !std::ranges::all_of(rows, valid))
+        return false;
+    double result = total.asNumber();
+    for (auto row : rows) {
+        if (dest < 0 && !valid(row))
+            return false;
+        auto &fields = target(row)->elements;
+        double term = fields[left].asNumber();
+        switch (plan.op) {
+        case Op::Read:
+            break;
+        case Op::Add:
+            term += fields[right].asNumber();
+            break;
+        case Op::Subtract:
+            term -= fields[right].asNumber();
+            break;
+        case Op::Multiply:
+            term *= fields[right].asNumber();
+            break;
+        case Op::Divide:
+            term /= fields[right].asNumber();
+            break;
+        }
+        if (dest >= 0)
+            fields.edit(heap.allocationBudget())[dest] = Value::number(term, heap);
+        result += term;
+    }
+    total = Value::number(result, heap);
+    return true;
+}
+
 bool Machine::runEnumerableSum(const EnumerableSum &plan, Env *env, Value base) {
     if (!base.is(Tag::Object))
         return false;
@@ -116,6 +223,8 @@ bool Machine::runEnumerableSum(const EnumerableSum &plan, Env *env, Value base) 
     auto *total = loopBinding(env, plan.total, true);
     if (!total || (!plan.lexical && (!item || item == total || item->is(Tag::Empty))))
         return false;
+    if (plan.record)
+        return runRecordSum(*plan.record, env, object, *total);
     if (plan.keys) {
         auto *source = loopBinding(env, plan.source);
         if (!source || !source->is(Tag::Object) || source->object() != object || !denseKeys(object))

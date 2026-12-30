@@ -209,9 +209,9 @@ set_source_files_properties(src/runtime/host.cpp src/runtime/host_binary_json.cp
     src/runtime/host_process.cpp src/runtime/host_signals.cpp src/runtime/host_terminal.cpp src/runtime/host_timers.cpp
     src/runtime/host_url.cpp src/runtime/host_workers.cpp src/runtime/value_graph.cpp PROPERTIES COMPILE_OPTIONS
     "$<$<AND:$<CONFIG:Release>,$<CXX_COMPILER_ID:Clang,AppleClang>>:-Oz>")
-# Numeric register operations and calendar arithmetic round each ECMAScript operation.
+# Numeric loops, register operations and calendar arithmetic round each ECMAScript operation.
 set_source_files_properties(src/vm/indexed_loop.cpp src/vm/indexed_steps.cpp src/vm/batched_loop.cpp src/vm/numeric_loop.cpp
-    src/runtime/calendar.cpp src/vm/leaf_code.cpp PROPERTIES COMPILE_OPTIONS
+    src/vm/iteration_sum.cpp src/runtime/calendar.cpp src/vm/leaf_code.cpp PROPERTIES COMPILE_OPTIONS
     "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>;$<$<CXX_COMPILER_ID:MSVC>:/fp:strict>")
 # Keep shared indexed-loop dispatch small when macOS translates x86-64 code.
 if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" AND

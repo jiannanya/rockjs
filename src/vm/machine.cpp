@@ -157,6 +157,7 @@ void Machine::traceRoots(Marker &m) {
     instanceChecks.clear();
     parsedStrings.clear();
     lastFormattedDate.string = nullptr;
+    lastHostAscii = nullptr;
     lastErrorStack.text = {};
     lastErrorStack.depth = 0;
     utcDateStrings.clear();
@@ -316,9 +317,14 @@ void Machine::discardWeakCaches() {
             values = nullptr;
     if (regexSubject.source && !regexSubject.source->isMarked())
         regexSubject = {};
-    if (shortStrings.size() > shortStringSweepLimit) {
-        // For a large cache, clearing consecutive slots costs less than
-        // reading a mark bit from each cached string's allocation page.
+    // Keep live labels across ordinary collections. When a stream of
+    // distinct strings saturates the cache, discard it in one pass.
+    const bool reused = std::exchange(reusedShortString, false);
+    if (!shortStringCount) {
+        // No entries were added since a previous sweep emptied the
+        // cache. Stop paying to scan and retain it on an idle heap.
+        std::vector<String *>().swap(shortStrings);
+    } else if (!reused && shortStringCount * 4 >= maxShortStrings * 3) {
         std::ranges::fill(shortStrings, nullptr);
         shortStringCount = 0;
     } else {

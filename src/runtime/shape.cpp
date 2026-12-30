@@ -1,3 +1,4 @@
+#include "frontend/lexer.hpp"
 #include "vm/machine.hpp"
 #include <array>
 #include <bit>
@@ -26,23 +27,24 @@ int Shape::find(std::string_view name) const {
 // A computed string key can often be compared without allocating a UTF-8
 // string or flattening a rope. All misses retain the ordinary lookup path.
 int Shape::findFlatString(const String &name) const {
-    if (name.length > 128)
+    if (name.length > maxKeyBytes)
         return -1;
+    char bytes[maxKeyBytes];
     if (const auto units = name.flatWide()) {
-        char bytes[128];
-        for (size_t i = 0; i < units->size(); ++i) {
-            if ((*units)[i] >= 128)
-                return -1;
-            bytes[i] = char((*units)[i]);
-        }
-        return find({bytes, units->size()});
+        const auto key = utf8Into(*units, bytes);
+        return key ? find(*key) : -1;
     }
-    if (const auto bytes = name.asciiView())
-        return find(*bytes);
+    if (const auto key = name.asciiView())
+        return find(*key);
+    if (const auto latin = name.latin1View()) {
+        if (const auto key = utf8FromLatin1Into(*latin, bytes))
+            return find(*key);
+    }
     return -1;
 }
 Shape *Shape::extend(const std::string &name, bool enumerable, bool writable, bool configurable) {
-    if (size >= maxFields || name.size() > 128 || (!name.empty() && uint8_t(name.front()) == 255))
+    if (size >= maxFields || name.size() > maxKeyBytes ||
+        (!name.empty() && uint8_t(name.front()) == 255))
         return nullptr;
     auto fingerprint = fingerprintOf(name);
     for (auto &child : children)

@@ -175,8 +175,24 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
         try {
             while (true) {
                 checkAgentStop();
-                if (heap.due() && !protectedDepth) [[unlikely]]
-                    collect();
+                if (heap.due() && !protectedDepth) [[unlikely]] {
+                    // Let a local assignment replace the old value before
+                    // tracing it. Otherwise refreshing a large dataset keeps
+                    // two generations alive until the following collection.
+                    auto discardsRoot = [&] {
+                        const auto &next = c.instructions[ip];
+                        if (next.op == Op::Pop)
+                            return true;
+                        if (next.op != Op::StoreDrop && next.op != Op::Store)
+                            return false;
+                        auto *env = scope(next.a);
+                        return !env->slots[next.b].is(Tag::Empty) &&
+                               !program.layouts[env->layout].isConstant(next.b);
+                    };
+                    if (heap.collectionRequested() || heap.allocationBudget().gcThreshold() ||
+                        !discardsRoot())
+                        collect();
+                }
                 auto ins = c.instructions[ip++];
                 if (stats) [[unlikely]]
                     ++stats->instructions;
@@ -1402,6 +1418,9 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                     auto left = stack.back();
                     if (left.plainNumber() && right.plainNumber() && Operator(a) <= Operator::Ushr)
                         stack.back() = numberBinary(Operator(a), left, right);
+                    else if (Operator(a) == Operator::Plus && left.is(Tag::String) &&
+                             (right.is(Tag::String) || right.is(Tag::Number)))
+                        stack.back() = addString(left, right, c, ip);
                     else {
                         stack.push_back(right);
                         auto result = binary(Operator(a), left, right);
@@ -1434,7 +1453,10 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                         pop();
                         break;
                     }
-                    auto value = binary(Operator(a), left, right);
+                    auto value = ins.op == Op::Add && left.is(Tag::String) &&
+                                         (right.is(Tag::String) || right.is(Tag::Number))
+                                     ? addString(left, right, c, ip)
+                                     : binary(Operator(a), left, right);
                     pop();
                     stack.back() = value;
                     break;

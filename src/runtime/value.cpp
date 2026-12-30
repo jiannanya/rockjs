@@ -194,25 +194,25 @@ Env *Heap::makeEnvironment(Env *parent, int layout, size_t count) {
         allocationTrace->allocated(env, sizeof(Env) + count * sizeof(Value));
     return env;
 }
-String *Heap::makeString(std::u16string text) {
-    auto *cell = strings.make(std::move(text));
+String *Heap::accountFlatString(String *cell) {
     budget.chargeCell(sizeof(String));
+    // Charge the final representation. Narrowing can make a UTF-16
+    // input fit inline, or a transferred buffer can have spare capacity.
+    if (auto bytes = cell->ownedBackingBytes())
+        budget.chargeStorage(bytes);
     return cell;
+}
+String *Heap::makeString(std::u16string text) {
+    return accountFlatString(strings.make(std::move(text)));
 }
 String *Heap::makeString(std::u16string_view text) {
-    auto *cell = strings.make(text);
-    budget.chargeCell(sizeof(String));
-    return cell;
+    return accountFlatString(strings.make(text));
 }
 String *Heap::makeString(std::string latin) {
-    auto *cell = strings.make(std::move(latin));
-    budget.chargeCell(sizeof(String));
-    return cell;
+    return accountFlatString(strings.make(std::move(latin)));
 }
 String *Heap::makeString(std::string_view latin) {
-    auto *cell = strings.make(latin);
-    budget.chargeCell(sizeof(String));
-    return cell;
+    return accountFlatString(strings.make(latin));
 }
 String *Heap::makeString(String::ProgramAscii source) {
     auto *cell = strings.make(source);
@@ -584,9 +584,15 @@ void Object::trace(Marker &m) {
             };
             field(values[0]);
             field(values[1]);
-        } else if (values.size() == 4) {
-            for (size_t i = 0; i < 4; ++i)
-                m.mark(values[i]);
+        } else if (values.size() <= Shape::maxFields) {
+            // Small records often mix labels and scalars. Keep the common
+            // flat-string mark in this traversal, without enqueueing a cell.
+            for (auto field : values) {
+                if (field.is(Tag::String))
+                    m.mark(field.stringCell());
+                else
+                    m.mark(field);
+            }
         } else {
             m.markValues(values);
         }
@@ -700,8 +706,15 @@ bool equal(Value a, Value b) {
         return a.asBoolean() == b.asBoolean();
     case Tag::String: {
         auto *left = a.stringCell(), *right = b.stringCell();
-        return left == right ||
-               (left->length == right->length && left->compare(*right) == std::strong_ordering::equal);
+        if (left == right)
+            return true;
+        if (left->length != right->length)
+            return false;
+        if (auto units = left->flatWide())
+            return right->equals(*units);
+        if (auto bytes = left->flatLatin())
+            return right->equals(*bytes);
+        return left->compare(*right) == std::strong_ordering::equal;
     }
     case Tag::BigInt:
         return a.big().compare(b.big()) == 0;

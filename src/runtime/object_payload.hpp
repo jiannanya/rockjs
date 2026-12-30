@@ -117,6 +117,9 @@ struct FunctionState {
     bool propertiesPending : 1 = false;
     bool constructible : 1 = false;
     bool nameScopePending : 1 = false;
+    // Only direct, immutable target[key] trap bodies can be remembered.
+    bool directProxyRead : 1 = false;
+    bool directProxyWrite : 1 = false;
     int code = -1;
 };
 inline void tracePayload(Marker &m, FunctionState &state) {

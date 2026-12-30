@@ -59,7 +59,11 @@ struct CompiledImageAccess {
 namespace bundle {
 namespace {
 // The rockjs prefix, program image tag and format version precede the feature flags.
-constexpr std::array<uint8_t, 8> signature{'r', 'o', 'c', 'k', 'j', 's', 'P', 1};
+constexpr std::array<uint8_t, 7> signature{'r', 'o', 'c', 'k', 'j', 's', 'P'};
+// Version 1 exhausted its flag byte. Emit the two-byte feature set only
+// for programs with a plan that an earlier interpreter would misread.
+constexpr uint8_t recordSumFlag = 1, queueLoopFlag = 2;
+constexpr uint8_t supportedExtensions = recordSumFlag | queueLoopFlag;
 constexpr uint8_t bigEndianFlag = 1, quickJSFlag = 2, indexedConverterFlag = 4, viewBatchFlag = 8,
                   viewReadFlag = 16, orderedLoopFlag = 32, bindingWriteFlag = 64, gatherSumFlag = 128;
 constexpr uint8_t supportedFlags = bigEndianFlag | quickJSFlag | indexedConverterFlag | viewBatchFlag |
@@ -101,10 +105,15 @@ class EmbeddedModules final : public WorkerModules {
     }
 };
 void execute(std::span<const uint8_t> bytes, std::span<const std::string> args) {
-    if (bytes.size() < signature.size() + 5 || !std::equal(signature.begin(), signature.end(), bytes.begin()) ||
-        (bytes[signature.size()] & ~supportedFlags))
+    if (bytes.size() < signature.size() + 6 ||
+        !std::equal(signature.begin(), signature.end(), bytes.begin()))
         throw Error("incompatible rockjs program image");
-    const auto flags = bytes[signature.size()];
+    const auto version = bytes[signature.size()];
+    const auto flags = bytes[signature.size() + 1];
+    const auto headerSize = signature.size() + 1 + version;
+    if ((version != 1 && version != 2) || bytes.size() < headerSize + 4 || (flags & ~supportedFlags) ||
+        (version == 2 && (bytes[headerSize - 1] & ~supportedExtensions)))
+        throw Error("incompatible rockjs program image");
     const bool bigEndian = flags & bigEndianFlag;
     auto payload = bytes.first(bytes.size() - 4);
     auto stored = bytes.last(4);
@@ -117,10 +126,10 @@ void execute(std::span<const uint8_t> bytes, std::span<const std::string> args) 
     Program program;
     program.quickJSCompatibility = flags & quickJSFlag;
     auto graph = std::make_unique<ModuleGraph>(program, true);
-    Archive reader(payload.subspan(signature.size() + 1), bigEndian);
+    Archive reader(payload.subspan(headerSize), bigEndian);
     transfer(reader, options, entries, program, *graph);
     // The agent joins any worker threads before the image goes out of scope.
-    EmbeddedModules workers(payload.subspan(signature.size() + 1), bigEndian);
+    EmbeddedModules workers(payload.subspan(headerSize), bigEndian);
     Agent agent;
     agent.workerModules = &workers;
     agent.allowHostModules = true;
@@ -205,11 +214,23 @@ std::vector<uint8_t> compile(std::span<const Source> files, Options options) {
     const bool gatherSums = std::ranges::any_of(program.numericLoops, [](const auto &plan) {
         return plan.stream == NumericLoop::Stream::GatherSum;
     });
+    const bool recordSums =
+        std::ranges::any_of(program.enumerableSums, [](const auto &plan) { return bool(plan.record); });
+    const bool queueLoops = std::ranges::any_of(program.numericLoops, [](const auto &plan) {
+        using Stream = NumericLoop::Stream;
+        return plan.stream == Stream::Rotate ||
+               ((plan.stream == Stream::TrimFront || plan.stream == Stream::TrimBack) &&
+                plan.value >= 0);
+    });
+    const uint8_t extensions = (recordSums ? recordSumFlag : 0) | (queueLoops ? queueLoopFlag : 0);
+    bytes.push_back(extensions ? 2 : 1);
     bytes.push_back((options.bigEndian ? bigEndianFlag : 0) |
                     (options.quickJSCompatibility ? quickJSFlag : 0) |
                     (converts ? indexedConverterFlag : 0) | (viewStores ? viewBatchFlag : 0) |
                     (viewReads ? viewReadFlag : 0) | (orderedLoops ? orderedLoopFlag : 0) |
                     (bindingWrites ? bindingWriteFlag : 0) | (gatherSums ? gatherSumFlag : 0));
+    if (extensions)
+        bytes.push_back(extensions);
     Archive writer(bytes, options.bigEndian);
     transfer(writer, options, entries, program, graph);
     auto hash = checksum(bytes);

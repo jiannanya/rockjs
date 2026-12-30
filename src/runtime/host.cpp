@@ -17,9 +17,16 @@
 #endif
 namespace rockjs {
 Value Machine::hostText(std::string_view bytes) {
-    if (isHostAscii(bytes))
-        return bytes.size() > 10 ? copyString(bytes) : text(bytes);
-    return string(decodeHostText(bytes));
+    // Remember only the last ASCII input, weakly. Equality against that
+    // value also proves that the incoming bytes need no UTF-8 decoding.
+    if (lastHostAscii && lastHostAscii->length == bytes.size() && lastHostAscii->flatLatin() == bytes)
+        return Value::stringReference(lastHostAscii);
+    if (!isHostAscii(bytes))
+        return string(decodeHostText(bytes));
+    auto value = copyString(bytes);
+    if (bytes.size() > 1)
+        lastHostAscii = value.stringCell();
+    return value;
 }
 Value Machine::hostOwnedText(std::string &&bytes) {
     if (bytes.size() <= 10)

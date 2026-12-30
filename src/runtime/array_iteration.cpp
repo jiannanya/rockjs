@@ -83,6 +83,7 @@ Value Machine::iterateArray(Native n, Value receiver, std::span<const Value> arg
         const auto values = object->elements.view();
         const auto end = std::min<uint64_t>(values.size(), len);
         const auto *needle = callback.stringCell();
+        const String *lastMiss = nullptr;
         for (; uint64_t(i) < end; i += reverse ? -1 : 1) {
             if ((i & 4095) == 0)
                 checkAgentStop();
@@ -92,8 +93,12 @@ Value Machine::iterateArray(Native n, Value receiver, std::span<const Value> arg
             if (!item.is(Tag::String))
                 continue;
             const auto *candidate = item.stringCell();
-            if (candidate == needle || (candidate->length == needle->length && equal(item, callback)))
+            // Repeated immutable labels only need one content comparison.
+            if (candidate == lastMiss || candidate->length != needle->length)
+                continue;
+            if (candidate == needle || equal(item, callback))
                 return n == N::ArrayIncludes ? Value::boolean(true) : Value::number(i);
+            lastMiss = candidate;
         }
     }
     // Objects, symbols and non-numeric primitives with a unique encoding
@@ -110,7 +115,8 @@ Value Machine::iterateArray(Native n, Value receiver, std::span<const Value> arg
                 const auto *data = values.data() + (reverse ? i - block + 1 : i);
                 bool skip = true;
                 for (int j = 0; j < block; ++j)
-                    skip &= !data[j].is(Tag::Empty) && !Value::sameRepresentation(data[j], callback);
+                    skip &= !Value::sameRepresentation(data[j], Value::empty()) &&
+                            !Value::sameRepresentation(data[j], callback);
                 if (!skip)
                     break;
                 i += reverse ? -block : block;
