@@ -24,6 +24,35 @@ template <class Exception, class F> void expect(F action, const char *message) {
     throw std::runtime_error(message);
 }
 
+void dispatchStackBudget(rockjs::RunOptions options) {
+    options.stackSize = 512 * 1024;
+    Context ctx(std::cout, options);
+    // Keep ordinary script frames live across a native reducer and proxy
+    // trap. The finally blocks also check that each frame unwinds once.
+    ctx.run(R"JS(
+        let exits = 0;
+        const row = new Proxy({value: 34}, {get(obj, key) { return obj[key] }});
+        function read(n) {
+            try {
+                return n ? 1 + read(n - 1) : [row].reduce((sum, item) => sum + item.value, 0);
+            } finally { ++exits }
+        }
+        function overflow() { return 1 + overflow() }
+    )JS");
+    check(ctx.evaluateScript("read(8)").asNumber() == 42, "nested dispatch within stack budget");
+    check(ctx.evaluateScript("exits").asNumber() == 9, "nested dispatch unwinding");
+    ctx.setStackSize(128 * 1024);
+    try {
+        ctx.evaluateScript("overflow()");
+        throw std::runtime_error("missing stack overflow");
+    } catch (const rockjs::Error &error) {
+        check(std::string_view(error.what()).find("stack overflow") != std::string_view::npos,
+              "wrong error at stack limit");
+    }
+    ctx.setStackSize(options.stackSize);
+    check(ctx.evaluateScript("read(8)").asNumber() == 42, "stack overflow recovery");
+}
+
 void proxies(rockjs::RunOptions options) {
     Context ctx(std::cout, options);
     ctx.run(R"JS(
@@ -1732,6 +1761,7 @@ int main() {
         for (auto backend : {rockjs::Backend::Register, rockjs::Backend::Stack}) {
             rockjs::RunOptions options;
             options.backend = backend;
+            dispatchStackBudget(options);
             proxies(options);
             forwardingLoops(options);
             compactInputs(options);

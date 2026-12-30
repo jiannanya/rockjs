@@ -2,6 +2,7 @@
 #include "frontend/lexer.hpp"
 #include "runtime/property_access.hpp"
 #include "vm/agent.hpp"
+#include "vm/dispatch.hpp"
 #include "vm/machine.hpp"
 #include "vm/modules.hpp"
 #include "vm/protected_call.hpp"
@@ -11,6 +12,40 @@
 #include <unordered_set>
 
 namespace rockjs {
+// Optimized builds keep one switch. At -O0 each case's temporaries and ASan
+// red zones otherwise occupy every active JS frame. Keep frequent operations
+// inline and run other groups in short-lived native frames on a second pass.
+// A break completes this instruction. A return, including JS undefined, must
+// exit the interpreter. A miss proceeds to the next switch.
+#if ROCKJS_SPLIT_DISPATCH
+#define ROCKJS_OUTLINE(name)                                                           \
+    default: goto try_##name;                                                          \
+    }                                                                                  \
+    continue;                                                                          \
+    try_##name:                                                                        \
+    if (outlined) {                                                                    \
+        auto outcome = Outcome::Return;                                                \
+        auto value = [&]() -> Value {                                                  \
+            switch (ins.op) {
+#define ROCKJS_END_OUTLINE                                                             \
+            default:                                                                   \
+                outcome = Outcome::Miss;                                               \
+                return {};                                                             \
+            }                                                                          \
+            outcome = Outcome::Next;                                                   \
+            return {};                                                                 \
+        }();                                                                           \
+        if (outcome == Outcome::Return)                                                \
+            return value;                                                              \
+        if (outcome == Outcome::Next)                                                  \
+            continue;                                                                  \
+    }                                                                                  \
+    switch (ins.op) {
+#else
+#define ROCKJS_OUTLINE(name)
+#define ROCKJS_END_OUTLINE
+#endif
+
 Value Machine::execute(int id, Env *env, bool construct, Value function, Value receiver, int ip,
                        Continuation *state, std::optional<Signal> *escape) {
     checkAgentStop();
@@ -278,6 +313,11 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                         c.instructions[ip - 1] = ins;
                 }
                 int a = ins.a, b = ins.b;
+#if ROCKJS_SPLIT_DISPATCH
+                enum class Outcome { Miss, Next, Return };
+                bool outlined = false;
+            dispatch:
+#endif
                 switch (ins.op) {
                 case Op::Register:
                     error("InternalError", "nested register instruction");
@@ -369,6 +409,7 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                         pop();
                     break;
                 }
+                ROCKJS_OUTLINE(bindings)
                 case Op::Global:
                     stack.push_back(readGlobalName(frame.env, a));
                     break;
@@ -490,6 +531,7 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                     stack.back() =
                         Value::boolean(deleteBinding(payload<ReferenceObject>(stack.back().object())));
                     break;
+                ROCKJS_END_OUTLINE
                 case Op::Enter: {
                     const auto entry = ScopeEntry(b);
                     if (entry == ScopeEntry::ReusableBlock && frame.reusableBlock && frame.reusableBlock->layout == a) {
@@ -522,6 +564,7 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                     std::copy(old->slots.begin(), old->slots.end(), frame.env->slots.begin());
                     break;
                 }
+                ROCKJS_OUTLINE(classes)
                 case Op::Function: {
                     auto value = closure(a, frame.env);
                     if (b) {
@@ -702,6 +745,7 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                     stack.push_back(instance);
                     break;
                 }
+                ROCKJS_END_OUTLINE
                 case Op::Array:
                     stack.push_back(array());
                     break;
@@ -721,6 +765,7 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                     stack.push_back(result);
                     break;
                 }
+                ROCKJS_OUTLINE(iteration)
                 case Op::Object:
                     stack.push_back(obj(plain(objectProto)));
                     break;
@@ -780,6 +825,7 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                     stack.push_back(obj(it));
                     break;
                 }
+                ROCKJS_END_OUTLINE
                 case Op::Next:
                 case Op::NextValue: {
                     auto *it = stack.back().object();
@@ -800,6 +846,7 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                         stack.push_back(v);
                     break;
                 }
+                ROCKJS_OUTLINE(spread)
                 case Op::RestValues:
                 case Op::ArraySpread: {
                     auto *it = pop().object();
@@ -854,6 +901,7 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                     stack.back() = prepareKey(stack.back());
                     break;
                 }
+                ROCKJS_END_OUTLINE
                 case Op::LocalGetNamed:
                 case Op::LocalGetMethod: {
                     auto receiver = frame.env->slots[b];
@@ -875,6 +923,7 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                         stack.push_back(val);
                     break;
                 }
+                ROCKJS_OUTLINE(properties)
                 case Op::GetNamed:
                 case Op::GetMethodNamed: {
                     std::optional<Signal> reported;
@@ -1078,6 +1127,7 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                     stack.push_back(value);
                     break;
                 }
+                ROCKJS_END_OUTLINE
                 case Op::CallList:
                 case Op::TailCall:
                 case Op::EvalCall:
@@ -1125,6 +1175,7 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                         stack.push_back(v);
                     break;
                 }
+                ROCKJS_OUTLINE(completion)
                 case Op::ResetCompletion:
                     frame.completion = {};
                     break;
@@ -1172,6 +1223,7 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                     recordDisposalError(handlers.back().saved, pop());
                     break;
                 case Op::IteratorGuard:
+                ROCKJS_END_OUTLINE
                 case Op::Finally:
                 case Op::Handler:
                     handlers.push_back({ins.op, a, frame.env, stack.size() - size_t(b)});
@@ -1202,6 +1254,7 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                         ip = a;
                     }
                     break;
+                ROCKJS_OUTLINE(loops)
                 case Op::InitializeFields:
                     if (initializeLiteralFields(program.fieldInitializations[b], frame.env))
                         ip = a;
@@ -1355,11 +1408,13 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                     ip = a;
                     break;
                 }
+                ROCKJS_END_OUTLINE
                 case Op::Jump:
                     if (c.registerWarmup && a < ip && !--c.registerWarmup)
                         lowerRegisters(program, c);
                     ip = a;
                     break;
+                ROCKJS_OUTLINE(branches)
                 case Op::False:
                     if (!truth(pop()))
                         ip = a;
@@ -1381,6 +1436,7 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                 case Op::Unary:
                     stack.back() = unary(Operator(a), stack.back());
                     break;
+                ROCKJS_END_OUTLINE
                 case Op::CompareLocalsFalse: {
                     auto t = c.localTests[b];
                     auto x = frame.env->slots[t.left];
@@ -1407,6 +1463,7 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                         ip = a;
                     break;
                 }
+                ROCKJS_OUTLINE(arithmetic)
                 case Op::BinaryLocal:
                 case Op::BinaryConstant: {
                     auto right = ins.op == Op::BinaryLocal ? frame.env->slots[b]
@@ -1429,6 +1486,7 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                     }
                     break;
                 }
+                ROCKJS_END_OUTLINE
                 case Op::Add:
                 case Op::Subtract:
                 case Op::Multiply:
@@ -1461,6 +1519,7 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                     stack.back() = value;
                     break;
                 }
+                ROCKJS_OUTLINE(updates)
                 case Op::Binary: {
                     auto v = binary(Operator(a), stack[stack.size() - 2], stack.back());
                     pop();
@@ -1536,7 +1595,14 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                     stack.back() = result;
                     break;
                 }
+                ROCKJS_END_OUTLINE
                 default:
+#if ROCKJS_SPLIT_DISPATCH
+                    if (!outlined) {
+                        outlined = true;
+                        goto dispatch;
+                    }
+#endif
                     throw Error("invalid internal opcode");
                 }
             }

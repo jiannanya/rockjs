@@ -1,6 +1,7 @@
 #include "vm/machine.hpp"
 #include "vm/protected_call.hpp"
 #include "vm/agent.hpp"
+#include "vm/dispatch.hpp"
 #include "runtime/host_timers.hpp"
 #include "runtime/host_io.hpp"
 #include "runtime/host_signals.hpp"
@@ -525,6 +526,10 @@ Value Machine::callOne(Value f, Value self, std::span<const Value> args, bool co
     if (fn->flavor == Flavor::Proxy)
         return proxyCall(fn, self, args, construct ? (newTarget ? newTarget : fn) : nullptr);
     if (fn->flavor == Flavor::Native) {
+#if ROCKJS_SPLIT_DISPATCH
+        // Script-to-script calls never need the native builtins' temporaries.
+        return [&]() -> Value {
+#endif
         const auto &native = payload<NativeObject>(fn);
         const int nativeIndex = native.code;
         if (construct && nativeIndex == int(Native::Date) && (!newTarget || newTarget == fn) && args.size() == 1 &&
@@ -705,6 +710,9 @@ Value Machine::callOne(Value f, Value self, std::span<const Value> args, bool co
             return disposalBuiltin(Native(nativeIndex), self, args, construct ? (newTarget ? newTarget : fn) : nullptr,
                                    environment);
         return invokeNative(Native(nativeIndex), self, args, construct, escape);
+#if ROCKJS_SPLIT_DISPATCH
+        }();
+#endif
     }
     auto &c = scriptBody(fn);
     if (c.returnsSelf && !construct) {
