@@ -1080,10 +1080,10 @@ bool Context::visitDataRecords(const ValueHandle &handle, const RecordVisitor &v
         const auto *shape = object->shape();
         if (!shape || shape->indexed || object->primitiveWrapper)
             return false;
+        const auto fields = object->elements.view();
         for (unsigned i = 0; i < shape->size; ++i) {
-            const auto field = object->elements[i];
-            if (shape->enumerable(i) && !(field.is(Tag::String) || field.is(Tag::Number) ||
-                                         field.is(Tag::Boolean) || field.nullish()))
+            const auto tag = fields[i].tag();
+            if ((tag < Tag::Undefined || tag > Tag::String) && shape->enumerable(i))
                 return false;
         }
     }
@@ -1113,16 +1113,18 @@ bool Context::visitDataRecords(const ValueHandle &handle, const RecordVisitor &v
             layout.reset(last, true);
             fields.resize(layout.count);
         }
+        const auto values = object->elements.view();
         for (size_t i = 0; i < layout.count; ++i) {
             const auto &key = layout[i];
-            const auto field = object->elements[key.size - 1];
+            const auto field = values[key.size - 1];
             auto &out = fields[i];
             out.name = key.key;
             if (field.is(Tag::String)) {
-                auto &label = labels[i % labels.size()];
                 auto *source = field.stringCell();
+                const auto address = reinterpret_cast<uintptr_t>(source);
+                auto &label = labels[((address >> 4) ^ (address >> 10)) % labels.size()];
                 if (label.source == source) {
-                    if (label.text.empty())
+                    if (label.text.empty() && source->length)
                         label.text = encodeString(field);
                     out.value = label.text;
                 } else {
@@ -1653,7 +1655,7 @@ Context::ValueHandle Context::makeDate(double epochMilliseconds) {
     });
 }
 Context::ValueHandle Context::makeString(std::u16string_view value) {
-    return state->create(state, [value](Machine &vm) { return vm.string(std::u16string(value)); });
+    return state->create(state, [value](Machine &vm) { return vm.copyString(value); });
 }
 Context::ValueHandle Context::makeUtf8String(std::string_view value) {
     return state->create(state, [value](Machine &vm) { return vm.hostText(value); });
@@ -1814,6 +1816,8 @@ Context::ValueHandle Context::parseJson(std::string_view input, std::string_view
     return state->capture(state, filename, [&](Machine &vm) {
         if (syntax == JsonSyntax::Extended)
             return vm.parseJson(vm.text(input), {}, true);
+        if (std::ranges::all_of(input, [](unsigned char c) { return c < 128; }))
+            return vm.parseLatinJson(input);
         return vm.parseJsonText(utf16(input));
     }, true);
 }

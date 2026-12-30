@@ -86,13 +86,23 @@ void Marker::drain() {
         if (valueRanges.empty())
             return;
         auto &range = valueRanges.back();
-        const auto batch = range.first(std::min(range.size(), rangeBatch));
+        auto batch = range.first(std::min(range.size(), rangeBatch));
         range = range.subspan(batch.size());
         if (range.empty())
             valueRanges.pop_back();
         // Pick a traversal order per batch. Primitive runs need just
         // the reference-tag test. Both paths accept mixed values.
         if (!batch.front().is(Tag::Object)) {
+            // Test complete runs of plain numbers together. A retained
+            // numeric encoding or a reference still needs scalar marking.
+            while (batch.size() >= 8) {
+                bool numbers = true;
+                for (unsigned i = 0; i < 8; ++i)
+                    numbers &= batch[i].plainNumber();
+                if (!numbers)
+                    break;
+                batch = batch.subspan(8);
+            }
             for (auto value : batch)
                 mark(value);
             continue;
@@ -561,6 +571,9 @@ void Object::trace(Marker &m) {
             };
             field(values[0]);
             field(values[1]);
+        } else if (values.size() == 4) {
+            for (size_t i = 0; i < 4; ++i)
+                m.mark(values[i]);
         } else {
             m.markValues(values);
         }

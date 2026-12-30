@@ -152,6 +152,11 @@ bool Machine::runStream(const NumericLoop &plan, Env *env, double first, double 
         if (!value->is(Tag::Number))
             return false;
         double result = value->asNumber();
+        if (o->flavor == Flavor::Proxy && plan.stream == Stream::Sum) {
+            o = numericProxyTarget(o, false);
+            if (!o || o->flavor != Flavor::Array || o->indexedFields)
+                return false;
+        }
         if (o->flavor == Flavor::Typed && plan.stream == Stream::Sum) {
             if (payload<ViewObject>(o).bigElements() || limit > payload<ViewObject>(o).length())
                 return false;
@@ -182,6 +187,11 @@ bool Machine::runStream(const NumericLoop &plan, Env *env, double first, double 
         return true;
     }
     bool push = plan.stream == Stream::Push;
+    // Projected stores require an ordinary dense destination. Plain
+    // indexed objects and typed views have different write semantics.
+    const bool projected = plan.fill == NumericLoop::Fill::IndexExpression;
+    if (projected && !push && o->flavor != Flavor::Array && o->flavor != Flavor::Proxy)
+        return false;
     bool induction = plan.fill == NumericLoop::Fill::Operand && plan.value == plan.index;
     if (plan.fill == NumericLoop::Fill::Null || plan.fill == NumericLoop::Fill::Boolean) {
         literal = plan.fill == NumericLoop::Fill::Null ? Value::null() : Value::boolean(plan.boolean);
@@ -248,6 +258,14 @@ bool Machine::runStream(const NumericLoop &plan, Env *env, double first, double 
         }
         return true;
     }
+    if (o->flavor == Flavor::Proxy && plan.stream == Stream::Store) {
+        // An absent slot could dispatch an inherited setter during the loop.
+        o = numericProxyTarget(o, true);
+        if (!o || o->flavor != Flavor::Array || o->dictionary() || limit > o->elements.size() ||
+            std::ranges::any_of(o->elements.view().subspan(begin, count),
+                                [](Value v) { return v.is(Tag::Empty); }))
+            return false;
+    }
     if (o->flavor != Flavor::Array || !canAppendDense(o) || o->indexedFields ||
         !o->properties().sparseElements().empty())
         return false;
@@ -260,12 +278,17 @@ bool Machine::runStream(const NumericLoop &plan, Env *env, double first, double 
     // Avoid turning a sparse store or a very large incremental growth into one eager allocation.
     if (begin > o->length || (limit > o->length && limit - o->length > 1048576))
         return false;
-    if (plan.fill == NumericLoop::Fill::IndexExpression) {
-        if (hasNativeStackLimit() || frames.size() >= stackProbeDepth || protectedDepth >= int(stackProbeDepth))
+    if (projected) {
+        // A store overwrites only its original interval, never the tail.
+        // Leave incremental growth and its allocation failures to the VM.
+        if ((!push && limit > o->length) || (push && hasNativeStackLimit()) ||
+            frames.size() >= stackProbeDepth || protectedDepth >= int(stackProbeDepth))
             return false;
-        auto elements = o->elements.overwrite(heap.allocationBudget(), limit);
-        fillIndexExpression(heap, elements.subspan(begin), plan.indexFill, first);
-        o->length = limit;
+        auto elements = push ? o->elements.overwrite(heap.allocationBudget(), limit)
+                             : o->elements.edit(heap.allocationBudget());
+        fillIndexExpression(heap, elements.subspan(begin, count), plan.indexFill, first);
+        if (push)
+            o->length = limit;
         return true;
     }
     if (nullShape) {

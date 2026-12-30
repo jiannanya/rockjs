@@ -49,6 +49,7 @@ class DenseElements {
             allocation::release(const_cast<Value *>(external.data));
         }
     }
+    void shrink(size_t n);
     bool oversized(size_t size) const {
         return capacity >= 4096 && size <= capacity / 8;
     }
@@ -124,6 +125,12 @@ class DenseElements {
         return {owned(), n};
     }
     void resize(AllocationBudget &, size_t n, Value fill = {});
+    // Finished builders can release substantial slack without making
+    // incremental appends pay for a reallocation after every resize.
+    void trimExcess() {
+        if (capacity >= 1024 && capacity - length > length / 4)
+            shrink(length);
+    }
     void clear() {
         if (capacity != inlineCapacity) {
             releaseOwned();

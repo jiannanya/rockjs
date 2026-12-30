@@ -7,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <deque>
+#include <type_traits>
 #include <variant>
 
 namespace rockjs {
@@ -127,17 +128,31 @@ std::string unexpected(std::u16string_view token) {
     return message;
 }
 
-template <bool extended = false> class Reader {
+std::string unexpected(std::string_view latin) {
+    // Only the bounded token preview participates in the diagnostic.
+    std::u16string preview;
+    for (unsigned char c : latin.substr(0, 256))
+        preview.push_back(c);
+    return unexpected(preview);
+}
+
+// Scan one-byte JSON directly. An escape may produce any UTF-16 code
+// unit, so escaped names and values use the shared decoding buffer.
+template <bool extended = false, class Char = char16_t> class Reader {
+    using View = std::basic_string_view<Char>;
+    static char16_t unit(Char c) {
+        return static_cast<std::make_unsigned_t<Char>>(c);
+    }
     Machine &vm;
     AllocationBudget &allocations;
-    std::u16string_view s;
+    View s;
     size_t i = 0;
     JsonRecords *records = nullptr;
     bool compatibility, raw;
     // Only the current parse borrows source slices. No script or collection
     // runs while the reader constructs the graph, including reviver input.
     struct Transition {
-        std::u16string_view spelling;
+        View spelling;
         Shape *next = nullptr;
     };
     static constexpr size_t transitionCount = 8;
@@ -145,10 +160,10 @@ template <bool extended = false> class Reader {
     std::array<String *, 16> strings{};
     std::u16string decoded;
     char16_t peek() {
-        return i < s.size() ? s[i] : 0;
+        return i < s.size() ? unit(s[i]) : 0;
     }
     bool take(char16_t c) {
-        if (i == s.size() || s[i] != c)
+        if (i == s.size() || unit(s[i]) != c)
             return false;
         ++i;
         return true;
@@ -192,7 +207,7 @@ template <bool extended = false> class Reader {
             offset = start;
         size_t line = 1, column = 1;
         for (size_t position = 0; position < offset; ++position) {
-            const auto ch = s[position];
+            const auto ch = unit(s[position]);
             if ((!compatibility && ch == u'\r') || ch == u'\n') {
                 ++line;
                 column = 1;
@@ -202,7 +217,7 @@ template <bool extended = false> class Reader {
             }
             ++column;
             if (ch >= 0xd800 && ch <= 0xdbff && position + 1 < offset &&
-                s[position + 1] >= 0xdc00 && s[position + 1] <= 0xdfff)
+                unit(s[position + 1]) >= 0xdc00 && unit(s[position + 1]) <= 0xdfff)
                 ++position;
         }
         const ErrorLocation location{"<input>", line, column};
@@ -243,33 +258,38 @@ template <bool extended = false> class Reader {
     bool isQuoted() {
         return peek() == '"' || (extended && peek() == '\'');
     }
-    std::u16string_view quoted() {
+    template <class Emit> auto quoted(Emit emit) {
         if (!isQuoted())
             fail(Expected::Name);
         size_t opening = i;
-        const auto delimiter = s[i++];
+        const auto delimiter = unit(s[i++]);
         // Leave unescaped names and values in the input. Materialize a
         // buffer only when backslash processing changes the spelling.
         const auto start = i;
-        while (i < s.size() && s[i] >= 32 && s[i] != '\\') {
-            if (s[i++] == delimiter)
-                return s.substr(start, i - start - 1);
+        while (i < s.size() && unit(s[i]) >= 32 && s[i] != '\\') {
+            if (unit(s[i++]) == delimiter)
+                return emit(s.substr(start, i - start - 1));
         }
         auto &out = decoded;
-        out.assign(s.substr(start, i - start));
+        if constexpr (std::is_same_v<Char, char16_t>)
+            out.assign(s.substr(start, i - start));
+        else {
+            out.resize(i - start);
+            std::transform(s.begin() + start, s.begin() + i, out.begin(), unit);
+        }
         while (!take(delimiter)) {
             if (i == s.size())
                 failAt(i, "Unexpected end of JSON input", opening);
             if (peek() < 32)
                 failAt(i, "Bad control character in string literal");
-            auto c = s[i++];
+            auto c = unit(s[i++]);
             if (c != '\\') {
                 out += c;
                 continue;
             }
             if (i == s.size())
                 failAt(i, "Unexpected end of JSON input", opening);
-            c = s[i++];
+            c = unit(s[i++]);
             if (c == delimiter) {
                 out += c;
                 continue;
@@ -322,7 +342,7 @@ template <bool extended = false> class Reader {
                 failAt(i - 1, "Bad escaped character");
             }
         }
-        return out;
+        return emit(std::u16string_view(out));
     }
     std::string propertyName() {
         if constexpr (extended) {
@@ -336,7 +356,12 @@ template <bool extended = false> class Reader {
                 return utf8(s.substr(first, i - first));
             }
         }
-        return utf8(quoted());
+        return quoted([](auto name) {
+            if constexpr (std::is_same_v<decltype(name), std::string_view>)
+                return utf8FromLatin1(name);
+            else
+                return utf8(name);
+        });
     }
     bool trailingComma(char16_t delimiter) {
         if constexpr (extended) {
@@ -346,7 +371,10 @@ template <bool extended = false> class Reader {
         return false;
     }
     bool literal(std::u16string_view text, bool signedNumber = false) {
-        if (s.substr(i, text.size()) != text)
+        if constexpr (std::is_same_v<Char, char16_t>) {
+            if (s.substr(i, text.size()) != text)
+                return false;
+        } else if (text.size() > s.size() - i || !std::equal(text.begin(), text.end(), s.begin() + i))
             return false;
         i += text.size();
         if (!signedNumber && compatibility && wordPart(peek()))
@@ -446,6 +474,7 @@ template <bool extended = false> class Reader {
             } while (take(',') && !trailingComma(']'));
             if (!take(']'))
                 fail(Expected::ArrayEnd);
+            a->elements.trimExcess();
             return obj(a);
         }
         return readLeaf();
@@ -525,24 +554,29 @@ template <bool extended = false> class Reader {
                     parent.record->length = uint32_t(i - parent.record->offset);
                 if (parent.close == u'}')
                     objectKeys.pop_back();
+                else
+                    parent.object->elements.trimExcess();
                 pending.pop_back();
             }
         }
     }
+    template <class Unit> Value leafString(std::basic_string_view<Unit> text) {
+        if (text.size() < 2 || text.size() > 64)
+            return vm.copyString(text);
+        // Cache repeated labels only within this parse and copy the input
+        // directly into the heap cell. No source views escape the reader.
+        const auto index =
+            (size_t(text.front()) * 31 + size_t(text.back()) + text.size()) % strings.size();
+        auto &slot = strings[index];
+        if (slot && slot->equals(text))
+            return Value::stringReference(slot);
+        auto result = vm.copyString(text);
+        slot = result.stringCell();
+        return result;
+    }
     Value readLeaf() {
-        if (isQuoted()) {
-            const auto text = quoted();
-            if (text.size() < 2 || text.size() > 64)
-                return vm.string(std::u16string(text));
-            // Status fields and labels often repeat across records. Bound
-            // the lookup cost and lifetime even for all-distinct input.
-            auto &cached = strings[(text.front() * 31 + text.back() + text.size()) % strings.size()];
-            if (cached && cached->equals(text))
-                return Value::stringReference(cached);
-            auto result = vm.string(std::u16string(text));
-            cached = result.stringCell();
-            return result;
-        }
+        if (isQuoted())
+            return quoted([&](auto text) { return leafString(text); });
         for (auto [spelling, v] : {std::pair<std::u16string_view, Value>{u"true", Value::boolean(true)},
                                   {u"false", Value::boolean(false)},
                                   {u"null", Value::null()}}) {
@@ -608,7 +642,7 @@ template <bool extended = false> class Reader {
     }
 
   public:
-    Reader(Machine &m, AllocationBudget &budget, std::u16string_view input, bool compatibility, bool raw = false)
+    Reader(Machine &m, AllocationBudget &budget, View input, bool compatibility, bool raw = false)
         : vm(m), allocations(budget), s(input), compatibility(compatibility), raw(raw) {}
     Value parse(JsonRecords *snapshot = nullptr) {
         records = snapshot;
@@ -624,6 +658,10 @@ template <bool extended = false> class Reader {
 Value Machine::parseJsonText(std::u16string_view input) {
     return Reader<>(*this, heap.allocationBudget(), input, program.quickJSCompatibility).parse();
 }
+Value Machine::parseLatinJson(std::string_view input) {
+    return Reader<false, char>(*this, heap.allocationBudget(), input, program.quickJSCompatibility)
+        .parse();
+}
 Value Machine::parseJsonValue(String *source) {
     auto &cache = jsonArrayCache;
     const bool repeated = cache.source == source;
@@ -631,7 +669,8 @@ Value Machine::parseJsonValue(String *source) {
         return makeSharedArray(*cache.values);
 
     std::u16string scratch;
-    const Value parsed = parseJsonText(source->view(scratch));
+    const auto bytes = source->latin1View();
+    const Value parsed = bytes ? parseLatinJson(*bytes) : parseJsonText(source->view(scratch));
     if (!repeated) {
         if (parsed.is(Tag::Object) && parsed.object()->flavor == Flavor::Array && source->length <= 16384 &&
             parsed.object()->length >= 4 && parsed.object()->length <= 1024)

@@ -321,7 +321,7 @@ bool Machine::setFrom(Object *target, const std::string &key, Value value, Value
                 return true;
         }
         if (o->flavor == Flavor::Proxy)
-            return proxySet(o, key, value, receiver, throwOnReject);
+            return proxySet(o, &key, value, receiver, throwOnReject);
         if (o->flavor == Flavor::ModuleNamespace)
             return false;
         auto desc = ownDescriptor(o, key);

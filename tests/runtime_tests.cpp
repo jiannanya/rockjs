@@ -157,6 +157,94 @@ std::vector<std::string> keys(Context &ctx, const Handle &object, bool enumerabl
     return result;
 }
 
+void forwardingLoops(rockjs::RunOptions options) {
+    Context ctx(std::cout, options);
+    ctx.run(R"JS(
+        function verify(x,msg){if(!x)throw new Error(msg)}
+        function read(p){let s=0;for(let i=0;i<128;i++)s+=p.x;return s}
+        function byKey(p,k){let s=0;for(let i=0;i<128;i++)s+=p[k];return s}
+        function write(p){for(let i=0;i<128;i++)p.x=i}
+        function stream(p){let s=0;for(let i=0;i<128;i++)s+=p[i];return s}
+        function store(p){for(let i=7;i<128;i++)p[i]=i+1}
+        const data={x:2,"名字":3}, handler={
+            get(t,k,r){return Reflect.get(t,k,r)},
+            set(t,k,v){t[k]=v;return true}
+        };
+        const p=new Proxy(data,handler);
+        verify(read(p)===256 && byKey(p,"名字")===384,"forward");
+        data.x=4;
+        verify(byKey(p,"x")===512,"different key");
+        const saved=Reflect.get;
+        let hits=0;
+        Reflect.get=function(){hits++;return 9};
+        verify(read(p)===1152 && hits===128,"replaced Reflect.get");
+        Reflect.get=saved;
+        let conversions=0;
+        verify(byKey(p,{toString(){conversions++;return "x"}})===512 && conversions===128,"key effects");
+        function changingKey(p,k) {
+            let s=0;
+            for(let i=0;i<128;i++){s+=p[k]; k="名字"}
+            return s;
+        }
+        verify(changingKey(p,"x")===385,"updated key");
+        write(p);
+        verify(data.x===127,"forward set");
+        handler.get=function(t,k){hits++; return t[k]+1};
+        function mixed(p){let s=0;for(let i=0;i<128;i++){p.x=i;s+=p.x}return s}
+        verify(mixed(p)===8256 && hits===256,"read after write");
+        handler.get=Reflect.get;
+        const pair=Proxy.revocable(data,handler);
+        verify(read(pair.proxy)===16256,"native forwarding");
+        pair.revoke();
+        let rejected=false;
+        try{read(pair.proxy)}catch(e){rejected=e instanceof TypeError}
+        verify(rejected,"revocation");
+        hits=0;
+        const observable=new Proxy(data,{get get(){hits++;return Reflect.get}});
+        verify(read(observable)===16256 && hits===128,"handler getter");
+        hits=0;
+        const access=new Proxy({get x(){hits++;return this===access?5:9}},handler);
+        verify(read(access)===640 && hits===128,"inherited receiver");
+        const a=Array.from({length:160},(_,i)=>i), proxy=new Proxy(a,handler);
+        verify(stream(proxy)===8128,"packed input");
+        store(a);
+        verify(a.length===160 && a[6]===6 && a[127]===128 && a[128]===128 && a[159]===159,"store range");
+        a.fill(1);
+        store(proxy);
+        verify(a.length===160 && a[6]===1 && a[127]===128 && a[128]===1 && a[159]===1,"proxy store range");
+        const typed=new Int32Array(160), plain={};
+        store(typed);
+        store(plain);
+        verify(typed[7]===8 && typed[127]===128 && typed[128]===0 && plain[127]===128,"store fallback");
+        function pattern(p){for(let i=-0;i<128;i++)p[i]=i%7*2}
+        pattern(proxy);
+        verify(Object.is(a[0],-0) && a[127]===2 && a[128]===1 && a.length===160,"periodic projection");
+        const short=[0,1,2,3,4,5,6];
+        store(short);
+        verify(short.length===128 && short[127]===128,"store extension");
+        const proto=Object.create(Array.prototype);
+        hits=0;
+        Object.defineProperty(proto,63,{get(){hits++;return 100},set(v){hits+=v}});
+        Object.setPrototypeOf(a,proto);
+        delete a[63];
+        store(proxy);
+        verify(hits===64 && !Object.hasOwn(a,63),"inherited setter");
+        stream(proxy);
+        verify(hits===65,"inherited getter");
+        let calls=0;
+        const deny=new Proxy(a,{set(t,k,v,r){calls++;verify(k==="0"&&r===deny,"key or receiver");return false}});
+        rejected=false;
+        try{(function(k){"use strict";deny[k]=2})(-0)}catch(e){rejected=e instanceof TypeError}
+        verify(rejected && calls===1,"strict numeric assignment");
+        const symbol=Symbol(), target={};
+        const nested=new Proxy(new Proxy(target,handler),handler);
+        for (const key of ["é","名字",symbol,7]) {
+            nested[key]=17;
+            verify(target[key]===17 && nested[key]===17,"nested proxy write");
+        }
+    )JS");
+}
+
 void records(rockjs::RunOptions options) {
     std::atomic<bool> stop = false;
     options.interruptFlag = &stop;
@@ -537,6 +625,12 @@ void propertyAndStringPaths(rockjs::RunOptions options) {
         delete fields.a;
         fields.a=9;
         lookup();
+        function invoke(base,key){return base[key](4)}
+        const receiver={n:7, run(x){return this.n+x}};
+        const sequence=[function(x){return this.length+x}];
+        verify(invoke(receiver,"run")===11 && invoke(sequence,-0)===5,"indexed method receiver");
+        Object.defineProperty(receiver,"run",{get(){return function(x){return this.n-x}}});
+        verify(invoke(receiver,"run")===3,"indexed method redefinition");
         const index=new Proxy({"0":4},{});
         verify(index[-0]===4 && index["0"]===4,"canonical index");
         let calls=0;
@@ -708,6 +802,78 @@ void storage(rockjs::RunOptions options) {
     check(ctx.memoryUsage().heap.objects.cells < 1024, "reclaim weak cycles");
 }
 
+void compactInputs(rockjs::RunOptions options) {
+    Context ctx(std::cout, options);
+    for (size_t n : {0, 1, 8, 9, 16, 17, 22, 23, 127, 128, 255, 256, 257, 2048}) {
+        std::u16string input(n, u'ÿ');
+        auto copy = ctx.makeString(input);
+        auto bytes = ctx.makeUtf8String(std::string(n, 'x'));
+        auto json = ctx.parseJson("\"" + std::string(n, 'a') + "\"");
+        input.assign(n, u'Z');
+        ctx.collectGarbage();
+        check(copy.asString() == std::u16string(n, u'ÿ') &&
+                  bytes.asString() == std::u16string(n, u'x') &&
+                  json.asString() == std::u16string(n, u'a'),
+              "string lifetime and storage boundaries");
+    }
+    // Compare with the same number of live slots in a pre-sized array.
+    // The slot size can differ between compact and wide builds.
+    ctx.collectGarbage();
+    const auto baseline = ctx.memoryUsage().heap.denseElements;
+    auto exact = ctx.evaluateScript("Array.from({length:12500},(_,i)=>i)");
+    ctx.collectGarbage();
+    const auto sized = ctx.memoryUsage().heap.denseElements;
+    {
+        auto values = ctx.parseJson(ctx.toUtf8(ctx.stringifyJson(exact)));
+        ctx.collectGarbage();
+        check(ctx.memoryUsage().heap.denseElements - sized <= (sized - baseline) * 5 / 4 &&
+                  ctx.getPropertyAtIndex(values, 12499).asNumber() == 12499,
+              "compact completed JSON array");
+    }
+    auto parsed = ctx.parseJson(R"({"é":"世界","escaped":"\u00e9\u0000\uD83D\uDE03"})");
+    check(ctx.getProperty(parsed, u"é").asString() == u"世界" &&
+              ctx.getProperty(parsed, u"escaped").asString() == std::u16string(u"é\0😃", 4),
+          "host UTF-8 JSON");
+    ctx.run(R"JS(
+        function verify(b,m) { if(!b)throw new Error(m); }
+        const latin='[{"école":"Été en août","v":"a\\n\\u4e16ÿ","n":-0,"ÿ":1,"\\u00ff":2}]';
+        const item=JSON.parse(latin)[0];
+        verify(item.école==="Été en août" && item.v==="a\n世ÿ" && item.ÿ===2 && Object.is(item.n,-0),"Latin JSON");
+        for (const bad of ['["ééééééééééé\u0000"]','{"naïve":ÿ}', '["ééééééééé\\u0zz0"]','["Café sans fin']) {
+            let caught=false;
+            try { JSON.parse(bad); } catch(e) {caught=e instanceof SyntaxError}
+            verify(caught,"invalid Latin JSON");
+        }
+        const deep=JSON.parse("[".repeat(90)+"["+("1,".repeat(2499))+"7]"+"]".repeat(90));
+        let list=deep;
+        for(let i=0;i<90;i++)list=list[0];
+        list.push(8);
+        verify(list.length===2501 && list[2499]===7 && list[2500]===8,"grown after parse");
+        const kept=Array.from({length:10000},(_,i)=>i).filter(x=>x<6000);
+        kept.push({value:17});
+        const numbers=Array.from({length:8193},(_,i)=>i+0.5);
+        for (const i of [7,8,255,256,4095,4096,8192])
+            numbers[i]={i,tag:"alive"+i,big:10n**35n+BigInt(i),key:Symbol("k")};
+        const k=Symbol(), obj={}, a=[obj,null,,false,undefined,k,obj];
+        verify(a.indexOf(k)===5 && a.lastIndexOf(obj,-2)===0 && a.includes(undefined,2),"identity search");
+        let effects=0;
+        const proto=Object.create(Array.prototype);
+        Object.defineProperty(proto,2,{get(){effects++;a[3]=obj;return true}});
+        Object.setPrototypeOf(a,proto);
+        verify(a.indexOf(obj,1)===3 && a.lastIndexOf(true)===2 && effects===2,"search accessor");
+        verify(a.indexOf(undefined)===4 && a.includes(null) && !a.includes(Symbol()),"search after hole");
+    )JS");
+    ctx.collectGarbage();
+    ctx.run(R"JS(
+        verify(kept.length===6001 && kept[5999]===5999 && kept[6000].value===17,"grown after filter");
+        for(const i of [7,8,255,256,4095,4096,8192]) {
+            const o=numbers[i];
+            verify(o.i===i && o.tag==="alive"+i && o.big===10n**35n+BigInt(i) && o.key.description==="k",
+                   "mixed numeric range survived collection");
+        }
+    )JS");
+}
+
 void garbage(rockjs::RunOptions options) {
     options.memoryLimit = 4 << 20;
     Context ctx(std::cout, options);
@@ -765,12 +931,16 @@ int main() {
             rockjs::RunOptions options;
             options.backend = backend;
             proxies(options);
+            forwardingLoops(options);
+            compactInputs(options);
             records(options);
             storage(options);
             garbage(options);
             packedArrays(options);
             dataPaths(options);
             options.stackSize = 1 << 20;
+            forwardingLoops(options);
+            compactInputs(options);
             packedArrays(options);
             dataPaths(options);
             conversions(options);
@@ -784,6 +954,8 @@ int main() {
             numericSearch(options);
             conversions(options);
             proxies(options);
+            forwardingLoops(options);
+            compactInputs(options);
         }
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

@@ -28,7 +28,7 @@ bool eraseShaped(Object *object, int offset) {
 } // namespace
 Value Machine::text(std::string_view s) {
     if (s.size() > 10 && std::ranges::all_of(s, [](unsigned char byte) { return byte < 128; }))
-        return latin1String(std::string(s));
+        return copyString(s);
     return string(utf16(s));
 }
 Value Machine::stringValue(Value v) {
@@ -271,6 +271,8 @@ void Machine::setIndex(Value base, Value key, Value value, bool strict) {
         key.asNumber() < UINT32_MAX && key.asNumber() == std::trunc(key.asNumber())) {
         auto i = uint32_t(key.asNumber());
         auto *o = base.object();
+        if (o->flavor == Flavor::Proxy)
+            return assignProxy(o, nullptr, value, base, strict, key);
         if (auto *view = payloadIf<ViewObject>(o)) {
             if (!setTypedElement(*view, i, value) && strict)
                 error("TypeError", "cannot assign an immutable element");
@@ -291,6 +293,8 @@ void Machine::setIndex(Value base, Value key, Value value, bool strict) {
         }
     }
     if (base.is(Tag::Object) && key.is(Tag::String)) {
+        if (base.object()->flavor == Flavor::Proxy)
+            return assignProxy(base.object(), nullptr, value, base, strict, key);
         if (auto *shape = base.object()->shape()) {
             const auto slot = computedOffset(shape, key.stringCell());
             if (slot >= 0 && shape->writable(slot)) {
@@ -667,11 +671,8 @@ void Machine::set(Value base, const std::string &k, Value value, bool strict) {
                 error("TypeError", "module namespace does not accept assignments");
             return;
         }
-        if (ancestor->flavor == Flavor::Proxy) {
-            if (!proxySet(ancestor, k, value, base, strict && program.quickJSCompatibility) && strict)
-                error("TypeError", program.quickJSCompatibility ? "proxy: cannot set property" : "proxy rejected assignment");
-            return;
-        }
+        if (ancestor->flavor == Flavor::Proxy)
+            return assignProxy(ancestor, &k, value, base, strict);
         if (ancestor->flavor == Flavor::Typed) {
             uint32_t index;
             if (numericIndex(k, index)) {

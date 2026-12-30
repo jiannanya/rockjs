@@ -430,7 +430,10 @@ Value Machine::runStackFrame(Object *fn, Value self, std::span<const Value> args
                     }
                 }
                 frame.line = i.line;
-                auto value = getIndex(read(a), k, escape);
+                auto base = read(a);
+                auto value = indexedData(base, k);
+                if (value.is(Tag::Empty))
+                    value = getIndex(base, k, escape);
                 if (escape && *escape) [[unlikely]]
                     return {};
                 *sp++ = value;
@@ -448,7 +451,9 @@ Value Machine::runStackFrame(Object *fn, Value self, std::span<const Value> args
                 if (usesArguments && (sp[-1].is(Tag::Empty) || sp[-2].is(Tag::Empty)))
                     materialize();
                 frame.line = i.line;
-                auto value = getIndex(sp[-2], sp[-1], escape);
+                auto value = indexedData(sp[-2], sp[-1]);
+                if (value.is(Tag::Empty))
+                    value = getIndex(sp[-2], sp[-1], escape);
                 if (escape && *escape) [[unlikely]]
                     return {};
                 sp[-2] = value;

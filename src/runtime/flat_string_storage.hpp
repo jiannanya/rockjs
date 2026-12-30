@@ -1,5 +1,6 @@
 #pragma once
 #include "platform/memory_account.hpp"
+#include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -29,10 +30,26 @@ template <class Char> union FlatStringStorage {
     } owned;
 
     template <class Input>
-        requires (std::same_as<std::remove_cvref_t<Input>, Text> || std::same_as<std::remove_cvref_t<Input>, View>)
+        requires(std::same_as<std::remove_cvref_t<Input>, Text> ||
+                 std::same_as<std::remove_cvref_t<Input>, View> ||
+                 (std::same_as<Char, char> &&
+                  std::same_as<std::remove_cvref_t<Input>, std::u16string_view>))
     explicit FlatStringStorage(Input &&text) : small{} {
+        // The caller already checked that every unit fits in one byte.
+        // Narrow directly into the final backing, including medium strings.
+        constexpr bool narrow = !std::same_as<typename std::remove_cvref_t<Input>::value_type, Char>;
+        auto copy = [&](Char *out) {
+            if constexpr (narrow)
+                std::copy(text.begin(), text.end(), out);
+            else
+                std::memcpy(out, text.data(), text.size() * sizeof(Char));
+        };
         if (text.size() > bufferCapacity) {
-            auto value = std::make_unique<Text>(std::forward<Input>(text));
+            std::unique_ptr<Text> value;
+            if constexpr (narrow)
+                value = std::make_unique<Text>(text.begin(), text.end());
+            else
+                value = std::make_unique<Text>(std::forward<Input>(text));
             owned.large = value.get();
             owned.account = activeAccount;
             if (owned.account) [[unlikely]]
@@ -43,10 +60,10 @@ template <class Char> union FlatStringStorage {
             Reservation charge(owned.account, (text.size() + 1) * sizeof(Char));
             owned.buffer = new Char[text.size() + 1];
             charge.commit();
-            std::memcpy(owned.buffer, text.data(), text.size() * sizeof(Char));
+            copy(owned.buffer);
             owned.buffer[text.size()] = 0;
         } else if (!text.empty()) {
-            std::memcpy(small, text.data(), text.size() * sizeof(Char));
+            copy(small);
         }
     }
 

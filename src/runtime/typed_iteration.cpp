@@ -205,6 +205,7 @@ std::optional<Value> Machine::transformPacked(Native op, std::span<const Value> 
                 if (truth(evaluate({}, i)))
                     out->elements.push_back(heap.allocationBudget(), items[i], count);
             }
+            out->elements.trimExcess();
             out->length = uint32_t(out->elements.size());
         }
     };

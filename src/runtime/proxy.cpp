@@ -1,4 +1,5 @@
 #include "frontend/lexer.hpp"
+#include "platform/stack_budget.hpp"
 #include "runtime/object_payload.hpp"
 #include "vm/machine.hpp"
 #include <algorithm>
@@ -41,7 +42,7 @@ struct Machine::ProxyTrap {
         if (!method.nullish() && (!method.is(Tag::Object) || !method.object()->callable()))
             vm.error("TypeError", "proxy trap is not callable");
     }
-    template <size_t required> const Code *simpleTrap() const {
+    template <size_t required> static const Code *simpleTrap(Machine &vm, Value method) {
         auto *function = method.object();
         if (function->flavor != Flavor::Function || !vm.usesCurrentRealm(function))
             return nullptr;
@@ -61,8 +62,8 @@ struct Machine::ProxyTrap {
         }
         return &code;
     }
-    bool forwardsWrite() const {
-        const auto *code = simpleTrap<3>();
+    static bool forwardsWrite(Machine &vm, Value method) {
+        const auto *code = simpleTrap<3>(vm, method);
         if (!code || code->instructions.size() < 6)
             return false;
         const auto &ops = code->instructions;
@@ -75,7 +76,7 @@ struct Machine::ProxyTrap {
     // Prove that the complete trap is a read of target[key] or a call to
     // the intrinsic Reflect.get with the original arguments. Never invoke
     // an accessor while testing a candidate or assume a global is immutable.
-    bool forwardsRead() {
+    static bool forwardsRead(Machine &vm, Value method) {
         auto reflectGet = [&](Value fn) {
             return fn.is(Tag::Object) && fn.object()->flavor == Flavor::Native &&
                    fn.object()->functionIndex() == int(Native::ReflectGet) &&
@@ -84,7 +85,7 @@ struct Machine::ProxyTrap {
         auto *function = method.object();
         if (function->flavor != Flavor::Function)
             return reflectGet(method);
-        const auto *code = simpleTrap<2>();
+        const auto *code = simpleTrap<2>(vm, method);
         if (!code)
             return false;
         const auto &args = code->parameterSlots;
@@ -121,6 +122,29 @@ struct Machine::ProxyTrap {
         return vm.call(method, handler, {args.begin(), args.size()});
     }
 };
+
+// Numeric loops never call script. Only inspect own data slots here:
+// a speculative failure must not invoke an accessor, trap or revocation error.
+// The caller must check every target slot and exclude writes to the handler.
+Object *Machine::numericProxyTarget(Object *proxy, bool write) {
+    if (heap.due() || frames.size() + 1 >= stackProbeDepth ||
+        protectedDepth + 1 >= int(stackProbeDepth) || (stackBudget && stackBudget->exhausted()))
+        return nullptr;
+    const auto &slots = payload<ProxyObject>(proxy);
+    if (!slots.handler.is(Tag::Object))
+        return nullptr;
+    auto *handler = slots.handler.object();
+    auto *target = slots.target.object();
+    if (handler->flavor != Flavor::Plain || handler->primitiveWrapper || !handler->shape() ||
+        (write && handler == target))
+        return nullptr;
+    const auto *method = handler->readShapedField(write ? "set" : "get");
+    if (!method || !method->is(Tag::Object))
+        return nullptr;
+    if (write ? !ProxyTrap::forwardsWrite(*this, *method) : !ProxyTrap::forwardsRead(*this, *method))
+        return nullptr;
+    return target;
+}
 
 Value Machine::proxyBuiltin(Native op, Object *function, std::span<const Value> args, bool construct) {
     if (construct != (op == Native::ProxyCtor))
@@ -189,7 +213,7 @@ Value Machine::proxyGet(Object *proxy, Value receiver, const std::string *proper
     auto *target = trap.target.object();
     const bool record = target->flavor == Flavor::Plain && !target->primitiveWrapper && target->shape();
     if ((record || (target->flavor == Flavor::Array && input.is(Tag::Number))) && !heap.due() &&
-        frames.size() + 1 < stackProbeDepth && trap.forwardsRead()) {
+        frames.size() + 1 < stackProbeDepth && ProxyTrap::forwardsRead(*this, trap.method)) {
         checkAgentStop();
         checkNativeStack();
         if (record) {
@@ -248,34 +272,62 @@ Value Machine::proxyGet(Object *proxy, Value receiver, const std::string *proper
     return result;
 }
 
-bool Machine::proxySet(Object *proxy, const std::string &key, Value value, Value receiver, bool throwOnReject) {
+void Machine::assignProxy(Object *proxy, const std::string *property, Value value, Value receiver,
+                          bool strict, Value input) {
+    if (!proxySet(proxy, property, value, receiver, strict && program.quickJSCompatibility, input) &&
+        strict)
+        error("TypeError",
+              program.quickJSCompatibility ? "proxy: cannot set property" : "proxy rejected assignment");
+}
+
+bool Machine::proxySet(Object *proxy, const std::string *property, Value value, Value receiver,
+                       bool throwOnReject, Value input) {
+    // Like proxyGet, keep a computed string or canonical array index in
+    // its original representation until the generic path needs a key.
+    assert(property || input.is(Tag::String) || input.is(Tag::Number));
     ProxyTrap trap(*this, proxy, "set");
     if (trap.method.nullish())
-        return setFrom(trap.target.object(), key, value, receiver, throwOnReject);
+        return property ? setFrom(trap.target.object(), *property, value, receiver, throwOnReject)
+                        : setFrom(trap.target.object(), key(input), value, receiver, throwOnReject);
     // Only t[k] = v; return true, on an existing writable own slot.
     // Neither assignment nor the invariant check can invoke user code.
     auto *target = trap.target.object();
     const bool record = target->flavor == Flavor::Plain && !target->primitiveWrapper && target->shape();
     if ((record ||
          (target->flavor == Flavor::Array && !target->indexedFields && !target->dictionary())) &&
-        !heap.due() && frames.size() + 1 < stackProbeDepth && trap.forwardsWrite()) {
+        !heap.due() && frames.size() + 1 < stackProbeDepth &&
+        ProxyTrap::forwardsWrite(*this, trap.method)) {
         checkAgentStop();
         checkNativeStack();
         if (record) {
-            if (auto *field = target->shapedField(key, true)) {
-                *field = value;
+            auto *shape = target->shape();
+            const int slot = property                ? shape->find(*property)
+                             : input.is(Tag::String) ? computedOffset(shape, input.stringCell())
+                                                     : shape->find(numberText(input.asNumber()));
+            if (slot >= 0 && shape->writable(slot)) {
+                target->elements.edit(heap.allocationBudget())[slot] = value;
                 return true;
             }
         } else {
-            uint32_t index;
-            if (indexOf(key, index) && index < target->elements.size() &&
-                !target->elements[index].is(Tag::Empty)) {
+            uint32_t index = UINT32_MAX;
+            if (input.is(Tag::Number))
+                index = uint32_t(input.asNumber());
+            else if (!indexOf(property ? *property : key(input), index))
+                index = UINT32_MAX;
+            if (index < target->elements.size() && !target->elements[index].is(Tag::Empty)) {
                 target->elements.edit(heap.allocationBudget())[index] = value;
                 return true;
             }
         }
     }
-    if (!truth(trap.invoke({trap.target, keyValue(key), value, receiver})))
+    std::string converted;
+    if (!property) {
+        converted = key(input);
+        property = &converted;
+    }
+    const auto &key = *property;
+    const auto name = input.is(Tag::String) ? input : keyValue(key);
+    if (!truth(trap.invoke({trap.target, name, value, receiver})))
         return false;
     if (!needsValueCheck(trap.target.object()))
         return true;

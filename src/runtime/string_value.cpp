@@ -24,14 +24,14 @@ std::strong_ordering compareCodeUnits(Left left, Right right) {
 String::String(std::u16string source)
     : form(useLatin(source) ? Form::Latin : Form::Wide), latin1Known(form == Form::Latin), length(source.size()) {
     if (form == Form::Latin)
-        std::construct_at(&latin, std::string(source.begin(), source.end()));
+        std::construct_at(&latin, std::u16string_view(source));
     else
         std::construct_at(&wide, std::move(source));
 }
 String::String(std::u16string_view source)
     : form(useLatin(source) ? Form::Latin : Form::Wide), latin1Known(form == Form::Latin), length(source.size()) {
     if (form == Form::Latin)
-        std::construct_at(&latin, std::string(source.begin(), source.end()));
+        std::construct_at(&latin, std::u16string_view(source));
     else
         std::construct_at(&wide, source);
 }
@@ -325,7 +325,8 @@ template <class Char> Value Machine::internShortString(std::basic_string_view<Ch
         return string({});
     if (text.size() == 1)
         return string(std::u16string(1, static_cast<std::make_unsigned_t<Char>>(text.front())));
-    if (shortStrings.empty() || (shortStringCount * 4 >= shortStrings.size() * 3 && shortStrings.size() < 8192)) {
+    if (shortStrings.empty() ||
+        (shortStringCount * 4 >= shortStrings.size() * 3 && shortStrings.size() < 4096)) {
         // A weak cache can discard its old entries on growth without widening compact strings.
         shortStrings.assign(shortStrings.empty() ? 128 : shortStrings.size() * 2, nullptr);
         shortStringCount = 0;
@@ -343,14 +344,16 @@ template <class Char> Value Machine::internShortString(std::basic_string_view<Ch
         } else if (!haveRoom) {
             slot = index;
             haveRoom = true;
+            // Large tables are cleared wholesale during collection. Unlike
+            // the small tables they cannot have holes in a probe chain.
+            if (shortStrings.size() > shortStringSweepLimit)
+                break;
         }
     }
-    if (text.size() >= 16)
-        heap.chargeStorage(text.size() * sizeof(Char));
-    auto *value = heap.makeString(text);
+    auto value = copyString(text);
     shortStringCount += haveRoom;
-    shortStrings[slot] = value;
-    return Value::stringReference(value);
+    shortStrings[slot] = value.stringCell();
+    return value;
 }
 Value Machine::shortString(std::u16string_view text) {
     return internShortString(text);

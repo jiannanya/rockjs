@@ -307,7 +307,9 @@ Value Machine::runWindow(Object *function, Value self, std::span<const Value> ar
             }
             case W::GetIndex: {
                 frame.line = i.line;
-                auto value = getIndex(r[i.x], r[i.y], escape);
+                auto value = indexedData(r[i.x], r[i.y]);
+                if (value.is(Tag::Empty))
+                    value = getIndex(r[i.x], r[i.y], escape);
                 if (escape && *escape) [[unlikely]]
                     return {};
                 r[i.out] = value;

@@ -77,6 +77,22 @@ Value Machine::iterateArray(Native n, Value receiver, std::span<const Value> arg
                 return n == N::ArrayIncludes ? Value::boolean(true) : Value::number(i);
         }
     }
+    // Objects, symbols and non-numeric primitives with a unique encoding
+    // compare by identity. A hole still requires the prototype lookup below.
+    if (search && object->flavor == Flavor::Array && !callback.is(Tag::String) &&
+        !callback.is(Tag::Number) && !callback.is(Tag::BigInt)) {
+        const auto values = object->elements.view();
+        const auto end = std::min<uint64_t>(values.size(), len);
+        for (; uint64_t(i) < end; i += reverse ? -1 : 1) {
+            if ((i & 4095) == 0)
+                checkAgentStop();
+            const auto item = values[i];
+            if (item.is(Tag::Empty))
+                break;
+            if (Value::sameRepresentation(item, callback))
+                return n == N::ArrayIncludes ? Value::boolean(true) : Value::number(i);
+        }
+    }
     Value result = reduce ? thisArg : Value{};
     bool started = args.size() > 1, fresh = false;
     if (n == N::Map || n == N::Filter)
@@ -133,6 +149,8 @@ Value Machine::iterateArray(Native n, Value receiver, std::span<const Value> arg
                 return n == N::FindIndex || n == N::FindLastIndex ? Value::number(i) : v;
         }
     }
+    if (fresh && n == N::Filter)
+        result.object()->elements.trimExcess();
     if (reduce && !started)
         error("TypeError", "empty reduce without initial value");
     if (n == N::IndexOf || n == N::LastIndexOf || n == N::FindIndex || n == N::FindLastIndex)

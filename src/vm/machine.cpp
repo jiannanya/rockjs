@@ -316,7 +316,7 @@ void Machine::discardWeakCaches() {
             values = nullptr;
     if (regexSubject.source && !regexSubject.source->isMarked())
         regexSubject = {};
-    if (shortStrings.size() > 1024) {
+    if (shortStrings.size() > shortStringSweepLimit) {
         // For a large cache, clearing consecutive slots costs less than
         // reading a mark bit from each cached string's allocation page.
         std::ranges::fill(shortStrings, nullptr);

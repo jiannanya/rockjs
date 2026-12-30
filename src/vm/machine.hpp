@@ -1,20 +1,22 @@
 #pragma once
-#include <atomic>
-#include "rockjs/engine.hpp"
 #include "compiler/bytecode.hpp"
+#include "rockjs/engine.hpp"
 #include "runtime/data_view.hpp"
 #include "runtime/object_payload.hpp"
-#include "runtime/promise.hpp"
 #include "runtime/output.hpp"
+#include "runtime/promise.hpp"
 #include "runtime/typed_methods.hpp"
 #include "vm/continuation.hpp"
 #include "vm/lookup_cache.hpp"
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <iosfwd>
 #include <map>
 #include <random>
+#include <type_traits>
 #include <unordered_set>
 namespace rockjs {
 class ModuleGraph;
@@ -1199,6 +1201,7 @@ class Machine {
     } jsonArrayCache;
     Value parseJsonValue(String *);
     Value parseJsonText(std::u16string_view);
+    Value parseLatinJson(std::string_view);
     Value parseJson(Value source, Value reviver, bool extended);
     Value makeRawJson(Value);
     Value jsonBuiltin(Native, std::span<const Value>);
@@ -1543,6 +1546,25 @@ class Machine {
     Value stepNumber(Value previous, int delta) const {
         return steppedNumber(previous, previous.asNumber() + delta);
     }
+    // A dense element or a plain data slot can be read without a call
+    // or any observable key conversion. Keep holes on the generic path.
+    Value indexedData(Value base, Value key) {
+        if (base.is(Tag::Object)) {
+            auto *object = base.object();
+            if (object->flavor == Flavor::Array && key.plainNumber()) {
+                const double index = key.asNumber();
+                if (index >= 0 && index < object->elements.size() && index == std::trunc(index))
+                    return object->elements[uint32_t(index)];
+            } else if (object->flavor == Flavor::Plain && key.is(Tag::String)) {
+                if (auto *shape = object->shape()) {
+                    const int offset = computedOffset(shape, key.stringCell());
+                    if (offset >= 0)
+                        return object->elements[offset];
+                }
+            }
+        }
+        return Value::empty();
+    }
     Value getIndex(Value, Value, std::optional<Signal> *escape = nullptr);
     Value readArrayElementOrUndefined(Value receiver, uint64_t index);
     bool canCreateDenseIndex(const Object *, uint32_t) const;
@@ -1591,6 +1613,21 @@ class Machine {
             heap.chargeStorage(s.capacity() * sizeof(char16_t));
         return Value::stringReference(heap.makeString(std::move(s)));
     }
+    // A borrowed input needs one copy. Byte views here contain Latin-1,
+    // never an undecoded multibyte UTF-8 sequence.
+    template <class Char> Value copyString(std::basic_string_view<Char> text) {
+        if (text.size() < 2) {
+            if constexpr (std::is_same_v<Char, char>)
+                return latin1String(std::string(text));
+            else
+                return string(std::u16string(text));
+        }
+        if (text.size() > String::maxLength)
+            error("RangeError", "invalid string length");
+        if (text.size() >= 16)
+            heap.chargeStorage(text.size() * sizeof(Char));
+        return Value::stringReference(heap.makeString(text));
+    }
     Value text(std::string_view s);
     Value latin1String(std::string bytes) {
         if (bytes.size() > String::maxLength)
@@ -1618,6 +1655,7 @@ class Machine {
         String *left = nullptr, *right = nullptr, *result = nullptr;
     };
     LookupCache<Concatenation, 256> concatenations{};
+    static constexpr size_t shortStringSweepLimit = 1024;
     std::vector<String *> shortStrings;
     size_t shortStringCount = 0;
     Value shortString(std::u16string_view);
@@ -1680,6 +1718,7 @@ class Machine {
         Value enumerable, configurable, value, writable, getter, setter;
     };
     struct ProxyTrap;
+    Object *numericProxyTarget(Object *, bool write);
     Value proxyBuiltin(Native, Object *, std::span<const Value>, bool);
     Value proxyCall(Object *, Value, std::span<const Value>, Object *newTarget);
     Value keyValue(const std::string &);
@@ -1707,7 +1746,9 @@ class Machine {
             return object->elements[forwardedKey->index];
         return Value::empty();
     }
-    bool proxySet(Object *, const std::string &, Value, Value, bool throwOnReject);
+    bool proxySet(Object *, const std::string *property, Value, Value, bool throwOnReject,
+                  Value input = {});
+    void assignProxy(Object *, const std::string *property, Value, Value, bool strict, Value input = {});
     bool proxyHas(Object *, const std::string &);
     bool proxyDelete(Object *, const std::string &);
     std::vector<std::string> proxyKeys(Object *);

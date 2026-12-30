@@ -18,7 +18,7 @@
 namespace rockjs {
 Value Machine::hostText(std::string_view bytes) {
     if (isHostAscii(bytes))
-        return bytes.size() > 10 ? latin1String(std::string(bytes)) : text(bytes);
+        return bytes.size() > 10 ? copyString(bytes) : text(bytes);
     return string(decodeHostText(bytes));
 }
 Value Machine::hostOwnedText(std::string &&bytes) {

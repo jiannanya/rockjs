@@ -49,7 +49,7 @@ struct OverwritePlan {
 };
 struct NumericLoop {
     OverwritePlan overwrite;
-    enum class Source { Local, Property, Element, Constant, Temporary };
+    enum class Source { Local, Property, Element, Constant, Temporary, Computed };
     enum class Op {
         Copy, Add, Subtract, Multiply, Divide, Remainder, IndexRemainder, BitAnd, BitOr, BitXor, Call, BigIntWidth,
         MathAbs, MathFloor, MathCeil, MathTrunc, MathRound, MathSqrt, MathMin, MathMax,
@@ -60,6 +60,7 @@ struct NumericLoop {
         Source source;
         Location local{-1, -1};
         std::string key;
+        // Element index, or the Computed key's slot in the base's scope.
         uint32_t index = 0;
         double number = 0;
         bool read = false, written = false;

@@ -169,7 +169,10 @@ template<class T, bool markInPage = false> class CellArena {
         const auto [page, index] = markedSlot(cell);
         const auto mask = UINT64_C(1) << (index & 63);
         auto &bits = page->marked[index / 64];
-        return !(std::exchange(bits, bits | mask) & mask);
+        if (bits & mask)
+            return false;
+        bits |= mask;
+        return true;
     }
     static bool isMarked(const T *cell) requires (markInPage) {
         const auto [page, index] = markedSlot(cell);

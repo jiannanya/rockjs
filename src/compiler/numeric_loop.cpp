@@ -315,9 +315,10 @@ class Builder {
             }
             plan.fill = NumericLoop::Fill::Object;
         } else {
-            if (op != Stream::Push || plan.stride != 1)
+            if (plan.stride != 1 || (op != Stream::Store && op != Stream::Push))
                 return false;
-            if (!indexExpression(*value, index) && !bigIntSequence(*value, index, v))
+            if (!indexExpression(*value, index) &&
+                (op != Stream::Push || !bigIntSequence(*value, index, v)))
                 return false;
         }
         if (v < 0 || b < 0 || (sum && (v == plan.index || v == plan.limit)))
@@ -357,6 +358,16 @@ class Builder {
             return widthConversion(*conversion);
         if (n.kind == K::Call)
             return callExpression(n);
+        if (n.kind == K::Member && n.children[0]->kind == K::Name && n.children[1]->kind == K::Name) {
+            auto base = resolve(n.children[0]->text, false);
+            auto key = resolve(n.children[1]->text, false);
+            if (!base || !key || key->depth < 0 || key->depth != base->depth || key->slot < 0)
+                return -1;
+            const auto &index = plan.operands[plan.index].local;
+            if (key->depth == index.depth && key->slot == index.slot)
+                return -1;
+            return operand({S::Computed, *base, {}, uint32_t(key->slot)}, false);
+        }
         if (n.kind != K::Binary)
             return place(n);
         auto op = operation(n.text);
@@ -499,9 +510,15 @@ class Builder {
             return header;
         }
         plan.polynomialDegree = bigIntPolynomialDegree(plan);
-        for (const auto &operand : plan.operands)
-            if ((operand.source == S::Property || operand.source == S::Element) && writesBinding(operand.local))
+        for (const auto &operand : plan.operands) {
+            if ((operand.source == S::Property || operand.source == S::Element ||
+                 operand.source == S::Computed) &&
+                writesBinding(operand.local))
                 return {};
+            if (operand.source == S::Computed &&
+                writesBinding({operand.local.depth, int(operand.index)}))
+                return {};
+        }
         for (const auto &call : plan.calls)
             if (writesBinding(call.callee))
                 return {};
@@ -522,7 +539,7 @@ class Builder {
             const auto &input = plan.operands[id];
             return id != plan.index && !input.written &&
                    (input.source == S::Constant || input.source == S::Local ||
-                    (allowProperty && input.source == S::Property));
+                    (allowProperty && (input.source == S::Property || input.source == S::Computed)));
         };
         if (!plan.steps.empty()) {
             const auto &sum = plan.steps.front();

@@ -82,6 +82,14 @@ int main() {
         function fill(){for(let i=0;i<5000;i++) p[i]=i+1;return a[0]+a[4999]}
     )",
            "fill()", 5001);
+    script("array_update", R"(
+        const rows=Array.from({length:10000},(_,i)=>i);
+        function update(){
+            for(let i=100;i<9900;i++) rows[i]=i%100+1;
+            return rows[99]+rows[100]+rows[9899]+rows[9900];
+        }
+    )",
+           "update()", 10100);
     script("proxy_array", R"(
         const a = new Proxy(Array.from({length:5000},(_,i)=>i),{get(t,k,r){return Reflect.get(t,k,r)}});
         function sum(){let n=0;for(let i=0;i<5000;i++) n+=a[i];return n}
@@ -237,6 +245,47 @@ int main() {
         function encode(){encoded=JSON.stringify(numbers);return encoded.length}
     )",
            "encode()", 48891);
+    script("proxy_rows", R"(
+        const handler={get(t,k){return t[k]},set(t,k,v){t[k]=v;return true}};
+        const rows=Array.from({length:3000},(_,i)=>new Proxy({a:i,b:i+1},handler));
+        function update(){
+            let total=0;
+            for(let i=0;i<rows.length;i++){
+                const key=i%2?"a":"b", row=rows[i];
+                row[key]=i;
+                total+=row[key];
+            }
+            return total;
+        }
+    )",
+           "update()", 4498500);
+    script("identity_search", R"(
+        const rows=Array.from({length:10000},(_,i)=>({i})), missing={};
+        function lookup(){
+            let n=0;
+            for(let i=0;i<50;i++) n+=rows.indexOf(rows[9999-i])+rows.lastIndexOf(missing);
+            return n;
+        }
+    )",
+           "lookup()", 498675);
+    script("filter_retained", R"(
+        const rows=Array.from({length:10000},(_,i)=>i);
+        let kept;
+        function select(){kept=rows.filter(x=>x<6000); return kept.length+kept[5999]}
+    )",
+           "select()", 11999);
+    script("json_latin", R"(
+        const input=JSON.stringify(Array.from({length:2500},(_,i)=>({id:i,label:i%2?"Café":"Été"})));
+        let result;
+        function read(){result=JSON.parse(input);return result.length+result[2499].label.charCodeAt(3)}
+    )",
+           "read()", 2733);
+    script("json_ascii", R"(
+        const input=JSON.stringify(Array.from({length:2500},(_,i)=>({id:i,label:"status",ok:true})));
+        let result;
+        function read(){result=JSON.parse(input);return result.length+result[2499].id}
+    )",
+           "read()", 4999);
     script("typed_copy", R"(
         const numbers=new Uint32Array(65536), view=new Float64Array(numbers.length);
         numbers[65535]=1234;
@@ -261,6 +310,67 @@ int main() {
            "join()", 59999);
     rockjs::RunOptions options;
     options.memoryLimit = 16 << 20;
+    {
+        Context host(std::cout, options);
+        std::u16string text(96, u'ÿ');
+        std::string bytes(96, 'a');
+        measure(
+            host, "host_strings",
+            [&] {
+                size_t length = 0;
+                for (int i = 0; i < 1000; ++i) {
+                    text.back() = char16_t(i % 256);
+                    bytes.back() = char('a' + i % 26);
+                    auto a = host.makeString(text), b = host.makeUtf8String(bytes);
+                    length += host.getProperty(a, u"length").asNumber() +
+                              host.getProperty(b, u"length").asNumber();
+                }
+                return length;
+            },
+            192000);
+    }
+    {
+        Context host(std::cout, options);
+        auto values = host.evaluateScript("Array.from({length:100000},(_,i)=>i+0.5)");
+        measure(
+            host, "collect_numbers",
+            [&] {
+                host.collectGarbage();
+                return host.getProperty(values, u"length").asNumber();
+            },
+            100000);
+    }
+    {
+        Context host(std::cout, options);
+        std::string input = "[";
+        for (int i = 0; i < 12500; ++i)
+            input += std::to_string(i) + (i == 12499 ? "]" : ",");
+        auto values = host.parseJson(input);
+        measure(
+            host, "host_json",
+            [&] {
+                values = host.parseJson(input);
+                return host.getPropertyAtIndex(values, 12499).asNumber();
+            },
+            12499);
+    }
+    {
+        Context host(std::cout, options);
+        auto values = host.evaluateScript(R"(
+            Array.from({length:5000},(_,i)=>({id:i,status:i%2?"ready":"pause",active:true}))
+        )");
+        measure(
+            host, "records_labels",
+            [&] {
+                size_t size = 0;
+                bool accepted =
+                    host.visitDataRecords(values, [&](std::span<Context::RecordField> fields) {
+                        size += std::get<std::string>(fields[1].value).size();
+                    });
+                return accepted ? size : 0;
+            },
+            25000);
+    }
     {
         Context host(std::cout, options);
         measure(

@@ -891,15 +891,9 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                         line = c.fusedReadPosition(ip - 1, receiver.is(Tag::Empty) ? 0 : 1, line);
                         uninitializedRead(frame.env, receiver.is(Tag::Empty) ? a : b);
                     }
-                    if (receiver.is(Tag::Object) && key.plainNumber() && key.asNumber() >= 0 &&
-                        key.asNumber() < UINT32_MAX && key.asNumber() == std::trunc(key.asNumber())) {
-                        auto *o = receiver.object();
-                        uint32_t i = uint32_t(key.asNumber());
-                        if (o->flavor == Flavor::Array && i < o->elements.size() &&
-                            !o->elements[i].is(Tag::Empty)) {
-                            stack.push_back(o->elements[i]);
-                            break;
-                        }
+                    if (auto value = indexedData(receiver, key); !value.is(Tag::Empty)) {
+                        stack.push_back(value);
+                        break;
                     }
                     stack.push_back(receiver);
                     stack.push_back(key);
@@ -917,6 +911,12 @@ Value Machine::executeInstructions(int id, Env *env, bool construct, Value funct
                 case Op::Get:
                 case Op::GetMethod: {
                     auto receiver = stack[stack.size() - 2];
+                    if (auto value = indexedData(receiver, stack.back()); !value.is(Tag::Empty)) {
+                        if (ins.op == Op::Get)
+                            pop();
+                        stack.back() = value;
+                        break;
+                    }
                     std::optional<Signal> reported;
                     auto v = getIndex(receiver, stack.back(), exceptionTarget(reported));
                     if (reported) [[unlikely]] {

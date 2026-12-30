@@ -159,10 +159,33 @@ bool Machine::runNumericLoop(const NumericLoop &plan, Env *env) {
             if (!cell->is(Tag::Object))
                 return false;
             auto *object = cell->object();
-            if (p.source == S::Property) {
+            if (p.source == S::Property || p.source == S::Computed) {
+                if (object->flavor == Flavor::Proxy) {
+                    // Other writes could replace a trap or Reflect.get.
+                    // A read-modify-write needs two independent trap proofs.
+                    if ((p.read && p.written) || !plan.calls.empty() || !plan.conversions.empty())
+                        return false;
+                    for (const auto &other : plan.operands) {
+                        if (&other != &p && other.written &&
+                            (other.source != S::Local || other.local.depth < 0))
+                            return false;
+                    }
+                    object = numericProxyTarget(object, p.written);
+                    if (!object || object->flavor != Flavor::Plain || object->primitiveWrapper ||
+                        !object->shape())
+                        return false;
+                }
                 if (object->flavor != Flavor::Plain || object->stringBox())
                     return false;
-                if (object->shape()) {
+                if (p.source == S::Computed) {
+                    const auto *key = slot({p.local.depth, int(p.index)});
+                    if (!key || !key->is(Tag::String) || !object->shape() || p.written)
+                        return false;
+                    const auto offset = computedOffset(object->shape(), key->stringCell());
+                    if (offset < 0)
+                        return false;
+                    cell = &object->elements.edit(heap.allocationBudget())[offset];
+                } else if (object->shape()) {
                     cell = object->shapedField(p.key, p.written);
                     if (!cell)
                         return false;
