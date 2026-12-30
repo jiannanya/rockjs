@@ -1,5 +1,6 @@
 #include "runtime/elements.hpp"
 #include <cassert>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -54,7 +55,23 @@ void DenseElements::ensureWritable(AllocationBudget &allocations, size_t require
     }
     if (n > UINT32_MAX)
         throw std::length_error("dense element capacity exceeded");
-    size_t growth = capacity + std::min(capacity / 2, UINT32_MAX - capacity);
+    bool optionalGrowth = false;
+    if (capacity > inlineCapacity && external.front) {
+        const auto reclaimed = external.front;
+        compactFront(length);
+        if (n <= capacity) {
+            // An exactly sized queue rotating one item at a time would
+            // otherwise move the entire live range on every push. Leave
+            // modest slack only when compaction reclaimed very little.
+            // Compare against the live size so the slack itself cannot
+            // raise the threshold and cause a second expansion.
+            if (n < 128 || reclaimed >= n / 64 || capacityHint <= capacity)
+                return;
+            optionalGrowth = true;
+        }
+    }
+    const auto extra = optionalGrowth ? capacity / 64 : capacity / 2;
+    size_t growth = capacity + std::min(extra, UINT32_MAX - capacity);
     size_t next = std::max(n, std::min(growth, capacityHint));
     if (next > std::numeric_limits<size_t>::max() / sizeof(Value))
         throw std::bad_array_new_length();
@@ -63,12 +80,18 @@ void DenseElements::ensureWritable(AllocationBudget &allocations, size_t require
     // Inline cells and shared literals keep their backing while we copy.
     const bool exterior = capacity > inlineCapacity;
     auto *trace = allocations.allocationTrace();
-    Reservation charge(allocations.account(), bytes - ownedBytes());
+    const auto increase = bytes - ownedBytes();
+    Reservation charge(allocations.account(), optionalGrowth ? 0 : increase);
+    if (optionalGrowth && !charge.tryExtend(increase))
+        return;
     const auto previous = exterior && trace ? reinterpret_cast<uintptr_t>(external.data) : 0;
     auto *buffer = static_cast<Value *>(exterior ? allocation::resize(const_cast<Value *>(external.data), bytes)
                                                 : allocation::allocate(bytes));
-    if (!buffer)
+    if (!buffer) {
+        if (optionalGrowth)
+            return;
         throw std::bad_alloc();
+    }
     if (!exterior)
         std::uninitialized_copy_n(data(), length, buffer);
     charge.commit();
@@ -94,6 +117,48 @@ void DenseElements::resize(AllocationBudget &allocations, size_t n, Value fill) 
         shrink(n);
     length = n;
 }
+void DenseElements::compactFront(size_t keep) {
+    auto *base = const_cast<Value *>(allocationBase());
+    std::memmove(base, external.data, keep * sizeof(Value));
+    capacity += external.front;
+    external.data = base;
+    external.front = 0;
+}
+void DenseElements::removeFront(size_t count) {
+    assert(count && count <= length);
+    const uint32_t remaining = length - uint32_t(count);
+    if (!remaining) {
+        clear();
+    } else if (remaining <= inlineCapacity) {
+        std::array<Value, inlineCapacity> kept{};
+        std::copy_n(data() + count, remaining, kept.data());
+        releaseOwned();
+        std::construct_at(&small, kept);
+        capacity = inlineCapacity;
+    } else {
+        // Borrowed literals only need to advance their view. Their owner
+        // stays live and a later write will detach the remaining elements.
+        external.data += count;
+        if (!borrowed()) {
+            external.front += uint32_t(count);
+            capacity -= uint32_t(count);
+            if (oversized(remaining))
+                shrink(remaining);
+        }
+    }
+    length = remaining;
+}
+bool DenseElements::reuseFront(std::span<const Value> items) {
+    if (capacity <= inlineCapacity || items.size() > external.front)
+        return false;
+    const auto count = uint32_t(items.size());
+    external.data -= count;
+    external.front -= count;
+    capacity += count;
+    length += count;
+    std::copy(items.begin(), items.end(), owned());
+    return true;
+}
 void DenseElements::shrink(size_t n) {
     if (n <= inlineCapacity) {
         std::array<Value, inlineCapacity> kept{};
@@ -102,6 +167,8 @@ void DenseElements::shrink(size_t n) {
         std::construct_at(&small, kept);
         capacity = inlineCapacity;
     } else {
+        if (external.front)
+            compactFront(n);
         const auto bytes = n * sizeof(Value);
         const auto old = reinterpret_cast<uintptr_t>(external.data);
         // Shrinking is optional. If realloc fails the old buffer and
@@ -133,10 +200,13 @@ void DenseElements::erase(AllocationBudget &allocations, size_t offset) {
         capacity = inlineCapacity;
     }
 }
-void DenseElements::append(AllocationBudget &allocations, std::span<const Value> values) {
+void DenseElements::append(AllocationBudget &allocations, std::span<const Value> values,
+                           size_t capacityHint) {
     if (values.empty())
         return;
-    reserve(allocations, length + values.size());
+    const size_t required = length + values.size();
+    if (required > capacity)
+        ensureWritable(allocations, required, capacityHint);
     std::uninitialized_copy(values.begin(), values.end(), owned() + length);
     length += values.size();
 }

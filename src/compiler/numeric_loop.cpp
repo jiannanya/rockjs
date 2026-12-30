@@ -460,9 +460,49 @@ class Builder {
         });
     }
 
+    // Only an unused, argument-free call can be collapsed. Resolve both
+    // occurrences of the receiver through the same lexical environment.
+    std::optional<NumericLoop> trimLoop(const Node &n) {
+        const auto *test = n.children[0].get();
+        const Node *bound = nullptr;
+        if (test->kind == K::Binary && (test->text == ">" || test->text == ">=")) {
+            plan.inclusive = test->text == ">=";
+            bound = test->children[1].get();
+            if (bound->kind != K::Number && bound->kind != K::Name)
+                return {};
+            test = test->children[0].get();
+        }
+        if (test->kind != K::Member || test->optional || test->children[0]->kind != K::Name ||
+            test->children[1]->kind != K::String || test->children[1]->text != "length")
+            return {};
+        const auto *body = n.children[1].get();
+        while (body->kind == K::Block && body->children.size() == 1)
+            body = body->children[0].get();
+        if (body->kind != K::Expr)
+            return {};
+        const auto &call = *body->children[0];
+        if (call.kind != K::Call || call.optional || call.children.size() != 1)
+            return {};
+        const auto &method = *call.children[0];
+        if (method.kind != K::Member || method.optional || method.children[0]->kind != K::Name ||
+            method.children[0]->text != test->children[0]->text || method.children[1]->kind != K::String)
+            return {};
+        const auto name = method.children[1]->text;
+        if (name != "shift" && name != "pop")
+            return {};
+        plan.base = place(*test->children[0]);
+        plan.limit = bound ? place(*bound) : operand({S::Constant}, false);
+        if (plan.base < 0 || plan.limit < 0 || plan.base == plan.limit)
+            return {};
+        plan.stream = name == "shift" ? NumericLoop::Stream::TrimFront : NumericLoop::Stream::TrimBack;
+        return std::move(plan);
+    }
+
   public:
     explicit Builder(const ResolveLocal &r) : resolve(r) {}
     std::optional<NumericLoop> build(const Node &n) {
+        if (n.kind == K::While)
+            return trimLoop(n);
         auto &test = *n.children[1];
         auto &step = *n.children[2];
         if (test.kind != K::Binary || (test.text != "<" && test.text != "<=") ||

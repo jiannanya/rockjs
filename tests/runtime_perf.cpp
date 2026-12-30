@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <iostream>
 #include <rockjs/engine.hpp>
@@ -232,6 +233,53 @@ int main() {
         }
     )",
            "drain()", 11);
+    constexpr auto queue = R"(
+        const source=Array.from({length:4096},(_,i)=>i);
+        function consume(){
+            const q=source.slice();
+            let n=0;
+            while(q.length) n+=q.shift();
+            return n;
+        }
+        function rotate(){
+            const q=source.slice();
+            for(let i=0;i<4096;++i) q.push(q.shift());
+            return q.length+q[0]+q[4095];
+        }
+        function prefix(){
+            const q=source.slice();
+            let n=0;
+            while(q.length) n+=q.splice(0,8)[0];
+            return n;
+        }
+        function trim(k){
+            const q=source.slice();
+            while(q.length>k) q.shift();
+            return q.length+q[0];
+        }
+    )";
+    script("queue_consume", queue, "consume()", 8386560);
+    script("queue_rotate", queue, "rotate()", 8191);
+    script("queue_prefix", queue, "prefix()", 1046528);
+    script("queue_trim", queue, "trim(32)", 4096);
+    script("text_search", R"(
+        const labels=Array.from({length:4096},(_,i)=>i%2 ? "label" : "长文字");
+        function search(){
+            let n=0;
+            for(let i=0;i<16;i++) n+=labels.indexOf("other")+labels.lastIndexOf("missing");
+            return n+32;
+        }
+    )",
+           "search()", 0);
+    script("concat_retained", R"(
+        const rows=Array.from({length:8192},(_,i)=>i);
+        let combined;
+        function combine(){
+            combined=rows.concat([17,18]);
+            return combined.length+combined[8192];
+        }
+    )",
+           "combine()", 8211);
     script("json_escaped", R"(
         const rows=Array.from({length:1000},(_,i)=>({
             id:i,text:"çafé \n\t\"user\" \u0000", suffix:"中文 🙂",skip:i%2?undefined:true}));
@@ -310,6 +358,23 @@ int main() {
            "join()", 59999);
     rockjs::RunOptions options;
     options.memoryLimit = 16 << 20;
+    {
+        Context host(std::cout, options);
+        auto text = host.evaluateScript("'编译é💡'.repeat(8192)");
+        measure(host, "host_repeat", [&] { return host.toUtf8(text).size(); }, 98304);
+    }
+    {
+        Context host(std::cout, options);
+        auto values =
+            host.evaluateScript("Array.from({length:100000},(_,i)=>[null,false,true,undefined,i][i%5])");
+        measure(
+            host, "collect_mixed",
+            [&] {
+                host.collectGarbage();
+                return host.getProperty(values, u"length").asNumber();
+            },
+            100000);
+    }
     {
         Context host(std::cout, options);
         std::u16string text(96, u'ÿ');
@@ -426,6 +491,15 @@ int main() {
         Context ctx(std::cout, options);
         auto rows = ctx.evaluateScript(input);
         measure(ctx, "fields", [&] { return readFields(ctx, rows, 5000); }, total);
+    }
+    {
+        std::atomic<bool> interrupted = false;
+        auto watched = options;
+        watched.interruptFlag = &interrupted;
+        watched.drainJobs = false;
+        Context host(std::cout, watched);
+        auto rows = host.evaluateScript(input);
+        measure(host, "watched_fields", [&] { return readFields(host, rows, 5000); }, total);
     }
     Context ctx(std::cout, options);
     auto rows = ctx.evaluateScript(input);

@@ -25,7 +25,11 @@ class DenseElements {
             Cell *owner;
             AllocationBudget *observer;
         };
+        // Reuse the space already provided by the three inline values.
+        // data points at the live range, capacity counts slots from data.
+        uint32_t front = 0;
     };
+    static_assert(sizeof(External) <= sizeof(Value) * inlineCapacity);
     union {
         std::array<Value, inlineCapacity> small{};
         External external;
@@ -38,20 +42,28 @@ class DenseElements {
         // Only private storage reaches this accessor. Shared literal storage detaches first.
         return const_cast<Value *>(data());
     }
+    const Value *allocationBase() const {
+        return external.data - external.front;
+    }
+    uint32_t storageCapacity() const {
+        return capacity > inlineCapacity ? capacity + external.front : capacity;
+    }
     void releaseOwned() {
         if (capacity > inlineCapacity) {
             if (external.observer) [[unlikely]] {
                 if (auto *trace = external.observer->allocationTrace())
-                    trace->released(external.data);
+                    trace->released(allocationBase());
                 if (auto *account = external.observer->account())
                     account->release(ownedBytes());
             }
-            allocation::release(const_cast<Value *>(external.data));
+            allocation::release(const_cast<Value *>(allocationBase()));
         }
     }
+    void compactFront(size_t keep);
     void shrink(size_t n);
     bool oversized(size_t size) const {
-        return capacity >= 4096 && size <= capacity / 8;
+        const auto total = storageCapacity();
+        return total >= 1024 && size <= total / 8;
     }
     void ensureWritable(AllocationBudget &, size_t required, size_t capacityHint = UINT32_MAX);
 
@@ -75,6 +87,17 @@ class DenseElements {
             ensureWritable(allocations, length);
         return {owned(), length};
     }
+    static bool packed(std::span<const Value> values) {
+        while (values.size() >= 8) {
+            bool hole = false;
+            for (unsigned j = 0; j < 8; ++j)
+                hole |= values[j].is(Tag::Empty);
+            if (hole)
+                return false;
+            values = values.subspan(8);
+        }
+        return std::ranges::none_of(values, [](Value v) { return v.is(Tag::Empty); });
+    }
     const Value &operator[](size_t i) const {
         return data()[i];
     }
@@ -97,7 +120,7 @@ class DenseElements {
         return capacity == 0;
     }
     size_t ownedBytes() const {
-        return capacity > inlineCapacity ? size_t(capacity) * sizeof(Value) : 0;
+        return capacity > inlineCapacity ? size_t(storageCapacity()) * sizeof(Value) : 0;
     }
     Cell *literalOwner() const { return external.owner; }
     static Buffer makeBuffer(size_t count);
@@ -128,7 +151,8 @@ class DenseElements {
     // Finished builders can release substantial slack without making
     // incremental appends pay for a reallocation after every resize.
     void trimExcess() {
-        if (capacity >= 1024 && capacity - length > length / 4)
+        const auto total = storageCapacity();
+        if (total >= 1024 && total - length > length / 4)
             shrink(length);
     }
     void clear() {
@@ -151,8 +175,10 @@ class DenseElements {
         else
             --length;
     }
+    void removeFront(size_t count);
+    bool reuseFront(std::span<const Value> items);
     void erase(AllocationBudget &, size_t offset);
-    void append(AllocationBudget &, std::span<const Value> values);
+    void append(AllocationBudget &, std::span<const Value>, size_t capacityHint = UINT32_MAX);
     template <typename It> void assign(AllocationBudget &allocations, It first, It last) {
         size_t n = first == last ? 0 : size_t(last - first);
         if (n > capacity || borrowed())

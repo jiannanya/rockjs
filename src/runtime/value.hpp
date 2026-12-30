@@ -162,6 +162,9 @@ struct String final {
     const uint32_t length;
     String(String *base, size_t start, size_t size);
     size_t backingLength() const;
+    String *repeatUnit() const {
+        return form == Form::Repeat ? repeated : nullptr;
+    }
     std::u16string_view view();
     std::u16string_view view(std::u16string &scratch);
     explicit String(std::u16string);

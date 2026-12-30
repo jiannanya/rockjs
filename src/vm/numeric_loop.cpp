@@ -62,6 +62,8 @@ Value *Machine::loopBinding(Env *env, Location loc, bool write) {
     return &scope->slots[loc.slot];
 }
 bool Machine::runNumericLoop(const NumericLoop &plan, Env *env) {
+    if (plan.stream == NumericLoop::Stream::TrimFront || plan.stream == NumericLoop::Stream::TrimBack)
+        return trimArrayLoop(plan, env);
     using S = NumericLoop::Source;
     using Op = NumericLoop::Op;
     auto slot = [&](Location loc, bool write = false) { return loopBinding(env, loc, write); };

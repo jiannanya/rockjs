@@ -325,6 +325,23 @@ struct Context::State : std::enable_shared_from_this<State>, PromiseRejectionObs
     ValueHandle importModule(const std::shared_ptr<State> &, Machine &, std::string_view referrer,
                              std::string_view specifier);
     static std::string exceptionMessage(Machine &, const Signal &, std::string_view filename);
+    // Only borrow a handle when reading own data cannot run JavaScript
+    // and the host boundary has no work. All other cases keep the rooted
+    // inputs and the complete script turn in withScriptEffects.
+    bool canReadData() const {
+        const auto &vm = *session.machine;
+        if (evaluating || reportMemory || vm.heap.due() ||
+            (vm.standardLibrary && !vm.installedHostGlobals) || !vm.keptObjects.empty())
+            return false;
+        // A host that schedules its own jobs polls once on entry. With
+        // automatic draining, keep the additional checks in drainPromiseJobs.
+        if (vm.stopAgent && (drainJobs || vm.stopAgent->load(std::memory_order_relaxed)))
+            return false;
+        return !drainJobs || (vm.promiseJobs.empty() && vm.pendingRejections.empty() &&
+                              vm.atomicWaiters.empty() && !vm.agent.hostTimers && !vm.agent.hostIo);
+    }
+    static const std::shared_ptr<ValueHandle::Root> &checkedRoot(const ValueHandle &,
+                                                                 const std::shared_ptr<State> &);
     static ValueHandle retain(const std::shared_ptr<State> &, Value);
     template <class Evaluate>
     ValueHandle capture(std::shared_ptr<State> owner, std::string_view filename, Evaluate evaluate,
@@ -633,6 +650,11 @@ const Context::ValueHandle::Root &Context::ValueHandle::checked() const {
     return *root;
 }
 std::shared_ptr<Context::ValueHandle::Root> Context::ValueHandle::requireOwner(const std::shared_ptr<State> &state) const {
+    return State::checkedRoot(*this, state);
+}
+const std::shared_ptr<Context::ValueHandle::Root> &
+Context::State::checkedRoot(const ValueHandle &handle, const std::shared_ptr<State> &state) {
+    const auto &root = handle.root;
     // The caller already pins its State. Compare control blocks without
     // acquiring a second strong reference to the handle's weak owner.
     if (!root || !state || root->owner.owner_before(state) || state.owner_before(root->owner))
@@ -973,6 +995,20 @@ std::string Context::moduleName(const CompiledCode &module) const {
     return State::moduleMachine(state, module).program.modules[module.entry].file;
 }
 Context::ValueHandle Context::getProperty(const ValueHandle &base, std::u16string_view name) {
+    if (state && state->canReadData()) {
+        const auto receiver = State::checkedRoot(base, state)->stored.value;
+        if (receiver.is(Tag::String) && name == u"length")
+            return State::retain(state, Value::constant(receiver.stringCell()->length));
+        if (receiver.is(Tag::Object)) {
+            auto *object = receiver.object();
+            if (object->flavor == Flavor::Array && name == u"length")
+                return State::retain(state, Value::constant(object->length));
+            if (object->flavor == Flavor::Plain && object->shape() && name.size() <= 128) {
+                if (const auto *slot = object->readShapedField(utf8(name)))
+                    return State::retain(state, *slot);
+            }
+        }
+    }
     auto root = base.requireOwner(state);
     return state->capture(state, {}, [&](Machine &vm) {
         return vm.get(root->stored.value, utf8(name));
@@ -987,6 +1023,13 @@ void Context::setProperty(const ValueHandle &base, std::u16string_view name, con
     }, true);
 }
 Context::ValueHandle Context::getPropertyByKey(const ValueHandle &base, const ValueHandle &key) {
+    if (state && state->canReadData()) {
+        auto receiver = State::checkedRoot(base, state)->stored.value;
+        auto property = State::checkedRoot(key, state)->stored.value;
+        auto field = state->session.machine->indexedData(receiver, property);
+        if (!field.is(Tag::Empty))
+            return State::retain(state, field);
+    }
     auto receiver = base.requireOwner(state);
     auto property = key.requireOwner(state);
     return state->capture(state, {}, [&](Machine &vm) {
@@ -1003,6 +1046,12 @@ void Context::setPropertyByKey(const ValueHandle &base, const ValueHandle &key, 
     }, true);
 }
 Context::ValueHandle Context::getPropertyAtIndex(const ValueHandle &base, std::int64_t index) {
+    if (index >= 0 && index < UINT32_MAX && state && state->canReadData()) {
+        auto receiver = State::checkedRoot(base, state)->stored.value;
+        auto field = state->session.machine->indexedData(receiver, Value::constant(double(index)));
+        if (!field.is(Tag::Empty))
+            return State::retain(state, field);
+    }
     auto receiver = base.requireOwner(state);
     return state->capture(state, {}, [&](Machine &vm) {
         if (index >= 0 && index < UINT32_MAX)
@@ -1050,9 +1099,29 @@ struct RecordLayout {
 };
 
 std::string encodeString(Value value, StringEncoding encoding = StringEncoding::Utf8) {
-    if (const auto bytes = value.stringCell()->latin1View())
+    auto *cell = value.stringCell();
+    if (const auto bytes = cell->latin1View())
         return utf8FromLatin1(*bytes);
-    return encoding == StringEncoding::Cesu8 ? cesu8(value.string()) : utf8(value.string());
+    if (auto *unit = cell->repeatUnit()) {
+        // Encode one period without retaining an expanded UTF-16 backing.
+        // A surrogate pair may straddle two copies in UTF-8.
+        const bool joined = encoding == StringEncoding::Utf8 &&
+                            (unit->codeUnitAt(0) & 0xfc00) == 0xdc00 &&
+                            (unit->codeUnitAt(unit->length - 1) & 0xfc00) == 0xd800;
+        if (!joined) {
+            auto result = encodeString(Value::stringReference(unit), encoding);
+            const size_t size = result.size() * (cell->length / unit->length);
+            if (activeAccount)
+                activeAccount->checkAvailable(size);
+            result.reserve(size);
+            while (result.size() < size)
+                result.append(result, 0, std::min(result.size(), size - result.size()));
+            return result;
+        }
+    }
+    std::u16string scratch;
+    auto text = cell->view(scratch);
+    return encoding == StringEncoding::Cesu8 ? cesu8(text) : utf8(text);
 }
 } // namespace
 
@@ -1148,6 +1217,15 @@ bool Context::visitDataRecords(const ValueHandle &handle, const RecordVisitor &v
 
 std::vector<Context::ValueHandle> Context::ownPropertyKeys(const ValueHandle &handle, PropertyKeyKind kind,
                                                           bool enumerableOnly) {
+    if (state && !state->lastKeys.empty() && state->canReadData()) {
+        const auto value = State::checkedRoot(handle, state)->stored.value;
+        if (value.is(Tag::Object) && value.object()->flavor == Flavor::Plain &&
+            !value.object()->primitiveWrapper && value.object()->shape() == state->lastKeyShape) {
+            if (kind == PropertyKeyKind::Symbol)
+                return {};
+            return state->lastKeys;
+        }
+    }
     auto root = handle.requireOwner(state);
     auto owner = state;
     std::vector<ValueHandle> result;
@@ -1399,6 +1477,13 @@ Context::ValueHandle Context::toString(const ValueHandle &handle) {
     }, true);
 }
 std::string Context::toUtf8(const ValueHandle &handle, StringEncoding encoding) {
+    if (state && state->canReadData()) {
+        const auto value = State::checkedRoot(handle, state)->stored.value;
+        if (value.is(Tag::String)) {
+            State::Operation operation(*state);
+            return encodeString(value, encoding);
+        }
+    }
     const auto root = handle.requireOwner(state);
     return state->queryScript(state, [&](Machine &vm) {
         return encodeString(vm.stringValue(root->stored.value), encoding);

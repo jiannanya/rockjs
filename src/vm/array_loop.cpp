@@ -1,7 +1,9 @@
+#include "platform/stack_budget.hpp"
 #include "runtime/object_payload.hpp"
 #include "runtime/typed_array.hpp"
 #include "vm/machine.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 namespace rockjs {
 namespace {
@@ -124,6 +126,39 @@ bool Machine::appendBigIntSequence(const NumericLoop &plan, Env *env, Object *ar
         if (i + 1 < end)
             integer.increment();
     }
+    return true;
+}
+bool Machine::trimArrayLoop(const NumericLoop &plan, Env *env) {
+    if (heap.due() || hasMultipleRealms || frames.size() >= stackProbeDepth ||
+        protectedDepth >= int(stackProbeDepth) || (stackBudget && stackBudget->exhausted()))
+        return false;
+    const auto *base = loopBinding(env, plan.operands[plan.base].local);
+    if (!base || !base->is(Tag::Object))
+        return false;
+    auto *array = base->object();
+    if (array->flavor != Flavor::Array || array->prototype != arrayProto)
+        return false;
+    const auto &bound = plan.operands[plan.limit];
+    double limit = bound.number;
+    if (bound.source != NumericLoop::Source::Constant) {
+        const auto *cell = loopBinding(env, bound.local);
+        if (!cell || !cell->is(Tag::Number))
+            return false;
+        limit = cell->asNumber();
+    }
+    // Reject conditions that remain true on an empty array. A mutation
+    // must not run until every guard has succeeded.
+    const auto keep = plan.inclusive ? std::ceil(limit) - 1 : std::floor(limit);
+    if (!(keep >= 0 && keep + 8 <= array->length) || !canMoveDense(array))
+        return false;
+    const bool front = plan.stream == NumericLoop::Stream::TrimFront;
+    if (!usesIntrinsic(array, front ? "shift" : "pop", front ? Native::Shift : Native::Pop))
+        return false;
+    if (front)
+        array->elements.removeFront(array->length - uint32_t(keep));
+    else
+        array->elements.resize(heap.allocationBudget(), uint32_t(keep));
+    array->length = uint32_t(keep);
     return true;
 }
 bool Machine::runStream(const NumericLoop &plan, Env *env, double first, double end) {

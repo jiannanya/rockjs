@@ -84,7 +84,7 @@ Value Machine::arrayBuiltin(Native n, Value self, std::span<const Value> args) {
         self = obj(toObject(self));
         auto [result, fresh] = speciesArray(self, 0);
         uint64_t next = 0;
-        auto append = [&](Value source) {
+        auto append = [&](Value source, bool last) {
             bool spread = false;
             if (source.is(Tag::Object)) {
                 auto flag = get(source, propertyKey(spreadableSymbol));
@@ -106,8 +106,11 @@ Value Machine::arrayBuiltin(Native n, Value self, std::span<const Value> args) {
                 next == result.object()->elements.size() && next + len <= UINT32_MAX &&
                 len == source.object()->elements.size() && !source.object()->indexedFields) {
                 const auto cells = source.object()->elements.view();
-                if (std::ranges::none_of(cells, [](Value v) { return v.is(Tag::Empty); })) {
-                    result.object()->elements.append(heap.allocationBudget(), cells);
+                if (DenseElements::packed(cells)) {
+                    // Only the last spread has a known final size. Avoid
+                    // geometric over-allocation without probing later inputs.
+                    result.object()->elements.append(heap.allocationBudget(), cells,
+                                                     last ? next + len : UINT32_MAX);
                     next += len;
                     result.object()->length = uint32_t(next);
                     return;
@@ -120,9 +123,11 @@ Value Machine::arrayBuiltin(Native n, Value self, std::span<const Value> args) {
             }
             next += len;
         };
-        append(self);
-        for (auto value : args)
-            append(value);
+        append(self, args.empty());
+        for (size_t i = 0; i < args.size(); ++i)
+            append(args[i], i + 1 == args.size());
+        if (fresh)
+            result.object()->elements.trimExcess();
         if (!fresh || next != result.object()->length)
             set(result, "length", Value::number(next), true);
         return result;
@@ -248,8 +253,15 @@ Value Machine::arrayBuiltin(Native n, Value self, std::span<const Value> args) {
             auto [result, fresh] = speciesArray(self, count);
             if (fresh && o->flavor == Flavor::Array && start < end && end <= o->elements.size()) {
                 auto view = std::span<const Value>(o->elements).subspan(start, end - start);
-                if (std::none_of(view.begin(), view.end(), [](Value v) { return v.is(Tag::Empty); })) {
-                    result.object()->elements.assign(heap.allocationBudget(), view.begin(), view.end());
+                if (DenseElements::packed(view)) {
+                    auto &destination = result.object()->elements;
+                    // Immutable literal storage already has a traced owner.
+                    // A slice can share a subrange and detach on first write.
+                    if (o->elements.borrowed() && view.size() > 3 &&
+                        view.size() >= o->elements.size() / 4)
+                        destination.shareLiteral(view, *o->elements.literalOwner());
+                    else
+                        destination.assign(heap.allocationBudget(), view.begin(), view.end());
                     return result;
                 }
             }

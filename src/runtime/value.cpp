@@ -93,6 +93,19 @@ void Marker::drain() {
         // Pick a traversal order per batch. Primitive runs need just
         // the reference-tag test. Both paths accept mixed values.
         if (!batch.front().is(Tag::Object)) {
+            // Mixed boolean/null/undefined runs also have no edges.
+            // Test the complete representation, including stored NaNs,
+            // before skipping a block. Keep the simpler numeric scan hot.
+            if (!batch.front().plainNumber() && !batch.front().needsTracing()) {
+                while (batch.size() >= 8) {
+                    bool traced = false;
+                    for (unsigned i = 0; i < 8; ++i)
+                        traced |= batch[i].needsTracing();
+                    if (traced)
+                        break;
+                    batch = batch.subspan(8);
+                }
+            }
             // Test complete runs of plain numbers together. A retained
             // numeric encoding or a reference still needs scalar marking.
             while (batch.size() >= 8) {

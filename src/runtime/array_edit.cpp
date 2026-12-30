@@ -4,6 +4,17 @@
 #include <cstring>
 
 namespace rockjs {
+// Moving holes can expose inherited elements even on a prototype
+// that has no indexed descriptors (for example, an ordinary array).
+bool Machine::canMoveDense(Object *object) const {
+    if (object->dictionary() || !canAppendDense(object))
+        return false;
+    for (auto *p = object->prototype; p; p = p->prototype)
+        if (p->indexed() &&
+            (!p->elements.empty() || (p->dictionary() && !p->dictionary()->sparseElements().empty())))
+            return false;
+    return true;
+}
 Value Machine::editArray(Native n, Value receiver, std::span<const Value> args) {
     using N = Native;
     constexpr int64_t maxLength = 9007199254740991;
@@ -43,8 +54,7 @@ Value Machine::editArray(Native n, Value receiver, std::span<const Value> args) 
     auto packed = [&](size_t first = 0, size_t count = std::dynamic_extent) {
         return object->flavor == Flavor::Array && object->length == len &&
                elements.size() == size_t(len) && !object->indexedFields &&
-               std::ranges::none_of(elements.view().subspan(first, count),
-                                    [](Value v) { return v.is(Tag::Empty); });
+               DenseElements::packed(elements.view().subspan(first, count));
     };
     auto editable = [&](int64_t next, size_t first = 0, size_t count = std::dynamic_extent) {
         return next <= UINT32_MAX && !object->dictionary() && (next <= len || canAppendDense(object)) &&
@@ -73,10 +83,14 @@ Value Machine::editArray(Native n, Value receiver, std::span<const Value> args) 
             resize(0);
             return {};
         }
-        if (editable(len - 1)) {
+        // A clean prototype chain lets holes move as holes. Otherwise
+        // require a data slot at every position before skipping the lookups.
+        if (canMoveDense(object) || editable(len - 1)) {
+            checkAgentStop();
             Value first = elements[0];
-            replace(0, 1, {});
-            return first;
+            elements.removeFront(1);
+            --object->length;
+            return first.is(Tag::Empty) ? Value{} : first;
         }
         Value first = read(0);
         for (int64_t i = 1; i < len; ++i)
@@ -88,8 +102,11 @@ Value Machine::editArray(Native n, Value receiver, std::span<const Value> args) 
     if (n == N::Unshift) {
         int64_t count = args.size();
         checkSize(len + count);
-        if (count && editable(len + count)) {
-            replace(0, 0, args);
+        if (count && len + count <= UINT32_MAX && canMoveDense(object)) {
+            if (elements.reuseFront(args))
+                object->length += uint32_t(count);
+            else
+                replace(0, 0, args);
             return Value::number(len + count);
         }
         if (count) {
@@ -154,6 +171,14 @@ Value Machine::editArray(Native n, Value receiver, std::span<const Value> args) 
     }
     if (n == N::Splice) {
         auto [removed, fresh] = speciesArray(self, deleted);
+        if (fresh && !start && deleted && !inserted && object->length == len && canMoveDense(object)) {
+            checkAgentStop();
+            const auto prefix = elements.view().first(size_t(deleted));
+            removed.object()->elements.assign(budget, prefix.begin(), prefix.end());
+            elements.removeFront(size_t(deleted));
+            object->length -= uint32_t(deleted);
+            return removed;
+        }
         if (fresh && (inserted || deleted) &&
             editable(len - deleted + inserted, start,
                      deleted == inserted ? size_t(deleted) : std::dynamic_extent)) {

@@ -874,6 +874,171 @@ void compactInputs(rockjs::RunOptions options) {
     )JS");
 }
 
+void queueAndSearch(rockjs::RunOptions options) {
+    Context ctx(std::cout, options);
+    ctx.run(R"JS(
+        function check(b,m) { if(!b)throw new Error(m); }
+        function sequence(n) { return Array.from({length:n},(_,i)=>i); }
+        function literal(){return [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15];}
+        function trim(a,k) { while (a.length>k) a.pop(); return a.length; }
+        function take(a,k) { while (a.length>=k) { a.shift(); } return a[0]; }
+        function drain(a) { while(a.length) a.shift(); }
+        for (const n of [1,2,3,4,5,8,15,16,63,64,65,1024]) {
+            const a=sequence(n);
+            for(let i=0;i<n*3+7;i++) {
+                const item=a.shift();
+                check(item===i%n,"rotate");
+                a.push(item);
+            }
+            const copy=a.slice();
+            const prefix=a.splice(0,Math.min(n,7));
+            a.unshift(...prefix);
+            check(a.join()===copy.join(),"prefix");
+            drain(a);
+            a.push(5);
+            check(a[0]===5 && a.length===1,"drain and refill");
+        }
+        for(let i=0;i<16;i++){
+            const a=literal();
+            a.shift();
+            const b=a.slice(1,-1);
+            b.shift(); b[1]=123; a[3]=70;
+            check(a[0]===1 && a[3]===70 && b[0]===3 && b[1]===123 && literal()[4]===4,"literal ranges");
+            check(trim(a,3.7)===3 && take(literal(),3.2)===13,"fractional limits");
+        }
+        const holey=literal();
+        delete holey[0]; delete holey[3]; delete holey[5];
+        check(holey.shift()===undefined && !(2 in holey),"shift holes");
+        const prefix=holey.splice(0,4);
+        check(!(2 in prefix) && !(0 in holey) && holey[1]===6,"splice holes");
+        holey.unshift("x","y");
+        check(!(2 in holey) && holey[3]===6,"reuse front holes");
+        const inherited=[,37];
+        const receiver=literal();
+        delete receiver[1];
+        Object.setPrototypeOf(receiver,inherited);
+        check(receiver.shift()===0 && Object.hasOwn(receiver,0) && receiver[0]===37,"inherited item");
+        let calls=0;
+        const custom=literal();
+        custom.pop=function(){calls++; return Array.prototype.pop.call(this)};
+        check(trim(custom,5)===5 && calls===11,"custom pop");
+        const proxy=new Proxy(literal(),{get(o,k,r){if(k==="shift")calls++;return Reflect.get(o,k,r)}});
+        check(take(proxy,3)===14 && calls===25,"proxy shift");
+        const limit={valueOf(){calls++;return 6}};
+        check(trim(literal(),limit)===6 && calls===36,"bound conversion");
+        const accessor=literal();
+        Object.defineProperty(accessor,"15",{get(){calls++;return 15},configurable:true});
+        check(trim(accessor,1)===1 && calls===37,"indexed getter");
+        for(const a of [Object.freeze(literal()),Object.defineProperty(literal(),"length",{writable:false})]){
+            let caught=false;
+            try {trim(a,1)} catch(e){caught=e instanceof TypeError}
+            check(caught && a.length===16,"read-only length");
+        }
+        const species=literal();
+        species.constructor={[Symbol.species]:class extends Array{}};
+        const cut=species.splice(0,4);
+        check(cut instanceof species.constructor[Symbol.species] && cut[3]===3 && species[0]===4,"species");
+        const key={}, values=sequence(33);
+        values[18]=key; values[22]=key; values[24]="a".repeat(250)+"€";
+        values[7]="前"; values[9]="后";
+        check(values.indexOf(key,1)===18 && values.lastIndexOf(key,-1)===22 && values.includes(key,19),"identity");
+        check(values.indexOf("a".repeat(125).repeat(2)+"€")===24 && values.lastIndexOf("前")===7,"string equality");
+        delete values[8];
+        Object.setPrototypeOf(values,{__proto__:Array.prototype,get 8(){return key}});
+        check(values.indexOf(key)===8 && values.lastIndexOf(key,17)===8,"observable hole");
+        const mixed=Array.from({length:4096},(_,i)=>i%2===0 ? null : false);
+        for(let i=0;i<16;i++) mixed[256*i+128+i]={id:i,tag:"row"+i};
+        const queued=Array.from({length:8192},(_,i)=>({id:i}));
+        queued.splice(0,1234);
+    )JS");
+    ctx.collectGarbage();
+    const auto start = ctx.memoryUsage().heap.denseElements;
+    auto ring = ctx.evaluateScript("const ring=sequence(4096); ring");
+    auto shift = ctx.getProperty(ring, u"shift");
+    auto push = ctx.getProperty(ring, u"push");
+    auto rotate = [&](const Handle &array) {
+        auto item = ctx.call(shift, {}, &array);
+        return ctx.call(push, {&item, 1}, &array).asNumber();
+    };
+    rotate(ctx.evaluateScript("[1,2,3]"));
+    ctx.collectGarbage();
+    // Optional capacity must not turn a size-preserving edit into an OOM.
+    ctx.setMemoryLimit(ctx.memoryUsage().allocatedBytes + 128);
+    check(rotate(ring) == 4096, "rotation under memory pressure");
+    ctx.setMemoryLimit(options.memoryLimit);
+    const auto exact = ctx.memoryUsage().heap.denseElements;
+    ctx.run("for (let i=1;i<8192;i++) ring.push(ring.shift()); check(ring[0]===0,'rotated')");
+    ctx.collectGarbage();
+    check(ctx.memoryUsage().heap.denseElements <= exact + (exact - start) / 32, "excess queue slack");
+    auto before = ctx.memoryUsage().heap.denseElements;
+    ctx.run(R"JS(
+        for(let i=0;i<16;i++) check(mixed[256*i+128+i].tag==="row"+i,"mixed GC block");
+        check(queued[0].id===1234 && queued[6957].id===8191,"roots after shift");
+        queued.push({id:8192});
+        queued.splice(0,6956);
+        check(queued[2].id===8192,"roots after compact");
+    )JS");
+    ctx.collectGarbage();
+    check(ctx.memoryUsage().heap.denseElements + 32000 < before, "queue backing not released");
+    ctx.run("check(queued[0].id===8190 && queued[2].id===8192,'inline roots')");
+}
+
+void directReads(rockjs::RunOptions options) {
+    Context ctx(std::cout, options);
+    auto record = ctx.evaluateScript("const row={id:3, name:'é'}; row");
+    auto key = ctx.makeString(u"id");
+    auto job = ctx.evaluateScript("()=>++row.id");
+    auto name = ctx.getProperty(record, u"name");
+    auto rows = ctx.evaluateScript("[row,4]");
+    for (int i = 0; i < 4; ++i)
+        check(ctx.ownPropertyKeys(record).size() == 2, "repeated keys");
+    ctx.enqueueJob(job);
+    auto old = ctx.getProperty(record, u"id");
+    check(old.asNumber() == 3 && !ctx.hasPendingJobs(), "job ordering");
+    ctx.enqueueJob(job);
+    check(ctx.getPropertyByKey(record, key).asNumber() == 4 && !ctx.hasPendingJobs(), "key job");
+    ctx.enqueueJob(job);
+    check(ctx.getPropertyAtIndex(rows, 1).asNumber() == 4 && !ctx.hasPendingJobs(), "index job");
+    ctx.enqueueJob(job);
+    check(ctx.toUtf8(name) == "é" && !ctx.hasPendingJobs(), "string job");
+    ctx.enqueueJob(job);
+    check(ctx.ownPropertyKeys(record).size() == 2 && !ctx.hasPendingJobs(), "keys job");
+    check(ctx.getProperty(record, u"id").asNumber() == 8 && old.asNumber() == 3, "held number");
+    auto text = ctx.evaluateScript("'文字é💡'.repeat(4096)");
+    auto split = ctx.evaluateScript(R"('\udc00\ud800'.repeat(257))");
+    ctx.collectGarbage();
+    const auto bytes = ctx.memoryUsage().allocatedBytes;
+    check(ctx.toUtf8(text).size() == 49152 &&
+              ctx.toUtf8(text, rockjs::StringEncoding::Cesu8).size() == 57344 &&
+              ctx.memoryUsage().allocatedBytes == bytes,
+          "export without widening repeated strings");
+    check(ctx.toUtf8(split).size() == 1030 &&
+              ctx.toUtf8(split, rockjs::StringEncoding::Cesu8).size() == 1542,
+          "surrogates across repeats");
+    Context other(std::cout, options);
+    auto foreign = other.makeString(u"id");
+    expect<rockjs::Error>([&] { ctx.getPropertyByKey(record, foreign); }, "foreign key");
+    expect<rockjs::Error>([&] { ctx.toUtf8(foreign); }, "foreign text");
+
+    std::atomic<bool> stop = false;
+    options.interruptFlag = &stop;
+    options.drainJobs = false;
+    Context watched(std::cout, options);
+    auto item = watched.evaluateScript("const item={n:1}; item");
+    auto property = watched.makeString(u"n");
+    auto list = watched.evaluateScript("[item]");
+    watched.enqueueJob(watched.evaluateScript("()=>item.n++"));
+    check(watched.getProperty(item, u"n").asNumber() == 1 && watched.hasPendingJobs(), "manual job");
+    stop = true;
+    expect<rockjs::HostInterrupt>([&] { watched.getProperty(item, u"n"); }, "interrupted field");
+    expect<rockjs::HostInterrupt>([&] { watched.getPropertyByKey(item, property); }, "interrupted key");
+    expect<rockjs::HostInterrupt>([&] { watched.getPropertyAtIndex(list, 0); }, "interrupted index");
+    expect<rockjs::HostInterrupt>([&] { watched.toUtf8(property); }, "interrupted text");
+    stop = false;
+    check(watched.executePendingJob() && watched.getPropertyByKey(item, property).asNumber() == 2,
+          "manual job recovery");
+}
+
 void garbage(rockjs::RunOptions options) {
     options.memoryLimit = 4 << 20;
     Context ctx(std::cout, options);
@@ -933,6 +1098,8 @@ int main() {
             proxies(options);
             forwardingLoops(options);
             compactInputs(options);
+            queueAndSearch(options);
+            directReads(options);
             records(options);
             storage(options);
             garbage(options);
@@ -941,6 +1108,8 @@ int main() {
             options.stackSize = 1 << 20;
             forwardingLoops(options);
             compactInputs(options);
+            queueAndSearch(options);
+            directReads(options);
             packedArrays(options);
             dataPaths(options);
             conversions(options);
@@ -956,6 +1125,8 @@ int main() {
             proxies(options);
             forwardingLoops(options);
             compactInputs(options);
+            queueAndSearch(options);
+            directReads(options);
         }
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

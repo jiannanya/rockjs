@@ -1354,7 +1354,7 @@ class Emitter {
                     return {};
                 return Location{loc.depth, loc.slot};
             };
-            auto plan = counted ? compileNumericLoop(n, resolve) : std::nullopt;
+            auto plan = compileNumericLoop(n, resolve);
             if (plan) {
                 if (plan->nullRecord)
                     plan->nullRecord->createKey = u.intern("create");

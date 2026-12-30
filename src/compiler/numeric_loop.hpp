@@ -76,7 +76,7 @@ struct NumericLoop {
         int result;
         std::optional<BasicMath> math;
     };
-    enum class Stream { None, Store, Push, Sum, PopSum, ClosureUpdates };
+    enum class Stream { None, Store, Push, Sum, PopSum, ClosureUpdates, TrimBack, TrimFront };
     enum class Fill { Operand, Null, Boolean, Object, BigIntSequence, IndexExpression };
     Fill fill = Fill::Operand;
     struct IndexExpression {

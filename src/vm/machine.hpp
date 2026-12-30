@@ -1422,6 +1422,7 @@ class Machine {
     bool executeRegister(const RegisterInstruction &, Frame &, int &ip, bool constructing,
                          std::optional<Signal> *escape);
     bool runNumericLoop(const NumericLoop &, Env *);
+    bool trimArrayLoop(const NumericLoop &, Env *);
     Value runEntryBranches(const EntryBranches &, Value, std::span<const Value>, int &);
     Value execute(int id, Env *env, bool construct = false, Value function = {}, Value receiver = {},
                   int ip = 0, Continuation *state = nullptr, std::optional<Signal> *escape = nullptr);
@@ -1569,6 +1570,7 @@ class Machine {
     Value readArrayElementOrUndefined(Value receiver, uint64_t index);
     bool canCreateDenseIndex(const Object *, uint32_t) const;
     bool canAppendDense(Object *) const;
+    bool canMoveDense(Object *) const;
     static constexpr uint64_t maxArrayLikeLength = UINT64_C(9007199254740991);
     uint64_t arrayLikeLength(Value);
     Value arrayFrom(Value constructor, std::span<const Value>);

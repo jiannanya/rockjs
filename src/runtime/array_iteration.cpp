@@ -77,12 +77,45 @@ Value Machine::iterateArray(Native n, Value receiver, std::span<const Value> arg
                 return n == N::ArrayIncludes ? Value::boolean(true) : Value::number(i);
         }
     }
+    // A dense string comparison only inspects the string cells. Keep
+    // the generic lookup for holes and for indices beyond the dense range.
+    if (search && object->flavor == Flavor::Array && callback.is(Tag::String)) {
+        const auto values = object->elements.view();
+        const auto end = std::min<uint64_t>(values.size(), len);
+        const auto *needle = callback.stringCell();
+        for (; uint64_t(i) < end; i += reverse ? -1 : 1) {
+            if ((i & 4095) == 0)
+                checkAgentStop();
+            const auto item = values[i];
+            if (item.is(Tag::Empty))
+                break;
+            if (!item.is(Tag::String))
+                continue;
+            const auto *candidate = item.stringCell();
+            if (candidate == needle || (candidate->length == needle->length && equal(item, callback)))
+                return n == N::ArrayIncludes ? Value::boolean(true) : Value::number(i);
+        }
+    }
     // Objects, symbols and non-numeric primitives with a unique encoding
     // compare by identity. A hole still requires the prototype lookup below.
     if (search && object->flavor == Flavor::Array && !callback.is(Tag::String) &&
         !callback.is(Tag::Number) && !callback.is(Tag::BigInt)) {
         const auto values = object->elements.view();
         const auto end = std::min<uint64_t>(values.size(), len);
+        constexpr int block = 8;
+        if (uint64_t(i) < end) {
+            while (reverse ? i >= block - 1 : uint64_t(i) + block <= end) {
+                if ((i & 4095) < block)
+                    checkAgentStop();
+                const auto *data = values.data() + (reverse ? i - block + 1 : i);
+                bool skip = true;
+                for (int j = 0; j < block; ++j)
+                    skip &= !data[j].is(Tag::Empty) && !Value::sameRepresentation(data[j], callback);
+                if (!skip)
+                    break;
+                i += reverse ? -block : block;
+            }
+        }
         for (; uint64_t(i) < end; i += reverse ? -1 : 1) {
             if ((i & 4095) == 0)
                 checkAgentStop();
