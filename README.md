@@ -261,6 +261,39 @@ ctx.setGCThreshold(0);
 
 脚本可从 `bjson` 或兼容入口 `./bjson.so` 导入内建 Binary JSON 模块。`write(value, references)` 返回 ArrayBuffer，`read(buffer, offset, length, references)` 解码所指定的字节区间。开启 `references` 可在往返时保留对象身份、循环引用和共用的缓冲区。嵌入宿主通过 `RunOptions::hostModules` 启用该模块。
 
+## 可选的语法树接口
+
+配置 `-DROCKJS_ENABLE_AST=ON` 后，`rockjs_engine` 提供 `<rockjs/ast.hpp>`。默认关闭。编译器和源码分析工具各自实例化同一套语法规则，正常执行脚本时无需创建额外的源码位置表。只在调用 `install` 的 Context 中注册 JavaScript 接口。
+
+```cpp
+#include <rockjs/ast.hpp>
+#include <iostream>
+
+auto tree = rockjs::ast::parse("let n = first + second", {.preserveParens = true});
+for (const auto &statement : tree.root().children("body"))
+    std::cout << statement.typeName() << ' ' << statement.source() << '\n';
+rockjs::ast::freeReferences(tree.root(), [](const auto &ref, bool shorthand) {
+    std::cout << ref.name() << ' ' << ref.start() << ' ' << shorthand << '\n';
+});
+rockjs::Context ctx(std::cout);
+rockjs::ast::install(ctx);
+```
+
+`Tree` 持有源码和语法节点。节点视图、迭代器及字符串视图的有效期与树相同。`child(field)` 返回第一个匹配子节点或空指针。`walk` 按前序遍历。`freeReferences` 按源码顺序报告未被词法声明遮蔽的标识符。布尔参数标记对象简写，方便调用方在改写时保留属性名。分析不模拟动态的 `eval` 和 `with` 名字查找。
+
+```js
+const ast = RockJS.ast
+const source = "中文{ (a + b) }"
+const expr = ast.parseExpressionAt(source, 3, {preserveParens: true})
+const code = source.slice(expr.start, expr.end) // (a + b)
+ast.walk(ast.parse("let n = 1"), node => { /* node.type, node.start, node.end */ })
+```
+
+- `parse` 接受脚本，`parseExpressionAt` 从指定位置读取单个表达式。两者进行语法和上下文检查，不执行输入。节点类型与子字段采用 ESTree 的常用命名。语法版本跟随 RockJS，当前接口不提供模块、注释和 token 列表。正则字面量提供 `raw` 和 `regex`，`value` 为 null。
+- `expressionEnd` 只读取表达式边界，包含外层括号。嵌入式语言可在生成完整脚本后统一检查上下文，省去构造和导出表达式树的开销。
+- 区间为左闭右开。C++ 的位置使用 UTF-8 字节偏移，JavaScript 的位置使用 UTF-16 码元偏移。语法错误通过 `ParseError` 或 `SyntaxError` 返回，行号从 1 起，列号从 0 起。
+- C++ 调用可通过 `Options::interrupt` 传入中断标志。传给 `install` 的标志必须在 Context 存活期间有效。向 JavaScript 导出整棵树会产生额外对象，批量源码处理建议直接使用 C++ 视图。
+
 ## 实现
 
 | 模块 | 职责 |

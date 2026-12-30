@@ -54,7 +54,7 @@ add_library(rockjs_engine
     src/frontend/diagnostics.cpp
     src/frontend/lexer.cpp
     src/frontend/statement_scan.cpp
-    src/frontend/parser.cpp
+    src/frontend/parse.cpp
     src/frontend/syntax_arena.cpp
     src/runtime/array_builtins.cpp
     src/runtime/array_flatten.cpp
@@ -181,7 +181,7 @@ add_library(rockjs_engine
     src/vm/execute.cpp
 )
 # Parsing and realm initialization are cold once a script enters its execution loop.
-set_source_files_properties(src/frontend/statement_scan.cpp src/frontend/parser.cpp src/frontend/lexer.cpp src/compiler/compiler.cpp
+set_source_files_properties(src/frontend/statement_scan.cpp src/frontend/parse.cpp src/frontend/lexer.cpp src/compiler/compiler.cpp
     src/compiler/packed_code.cpp src/compiler/source_text.cpp
     src/compiler/entry_branch.cpp src/compiler/leaf_code.cpp src/compiler/window.cpp src/compiler/window_bindings.cpp
     src/compiler/object_leaf.cpp src/compiler/fusion.cpp src/compiler/registers.cpp
@@ -219,6 +219,15 @@ if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" AND
      (NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")))
     set_property(SOURCE src/vm/indexed_loop.cpp src/vm/indexed_steps.cpp src/vm/batched_loop.cpp
         APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
+endif()
+option(ROCKJS_ENABLE_AST "Build the opt-in source AST and JavaScript bindings" OFF)
+if(ROCKJS_ENABLE_AST)
+    # Instantiate the source-preserving parser separately. Enabling the API
+    # cannot change code generation in the ordinary parser translation unit.
+    set(rockjs_ast_sources src/frontend/ast.cpp src/frontend/ast_js.cpp src/frontend/ast_scope.cpp)
+    target_sources(rockjs_engine PRIVATE ${rockjs_ast_sources})
+    set_source_files_properties(${rockjs_ast_sources} PROPERTIES COMPILE_OPTIONS
+        "$<$<AND:$<CONFIG:Release>,$<CXX_COMPILER_ID:GNU,Clang,AppleClang>>:-Os>")
 endif()
 option(ROCKJS_WIDE_VALUES "Use a separate tag and payload for JavaScript values" OFF)
 if(ROCKJS_WIDE_VALUES)
@@ -267,6 +276,11 @@ endif()
 if(PROJECT_IS_TOP_LEVEL)
     include(CTest)
     if(BUILD_TESTING)
+        if(ROCKJS_ENABLE_AST)
+            add_executable(rockjs_ast_tests tests/ast_tests.cpp)
+            target_link_libraries(rockjs_ast_tests PRIVATE rockjs_engine)
+            add_test(NAME rockjs_ast COMMAND rockjs_ast_tests)
+        endif()
         add_executable(rockjs_runtime_tests tests/runtime_tests.cpp)
         target_link_libraries(rockjs_runtime_tests PRIVATE rockjs_engine)
         add_test(NAME rockjs_runtime COMMAND rockjs_runtime_tests)
@@ -275,4 +289,7 @@ if(PROJECT_IS_TOP_LEVEL)
     endif()
 endif()
 install(TARGETS rockjs rockjsc rockjs_engine)
-install(DIRECTORY include/ DESTINATION include)
+install(DIRECTORY include/ DESTINATION include PATTERN "ast.hpp" EXCLUDE)
+if(ROCKJS_ENABLE_AST)
+    install(FILES include/rockjs/ast.hpp DESTINATION include/rockjs)
+endif()

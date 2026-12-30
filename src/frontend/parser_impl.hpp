@@ -1,4 +1,6 @@
+#pragma once
 #include "frontend/parser.hpp"
+#include "frontend/ast_record.hpp"
 #include "rockjs/engine.hpp"
 #include "frontend/diagnostics.hpp"
 #include "frontend/lexer.hpp"
@@ -9,6 +11,7 @@
 #include <cassert>
 #include <iterator>
 #include <optional>
+#include <type_traits>
 #include <utility>
 namespace rockjs {
 namespace {
@@ -216,7 +219,39 @@ class TokenBuffer {
         }
     }
 };
-class Parser {
+// Compile out all location bookkeeping for execution and bytecode generation.
+template <bool Capture = false> class Parser {
+    [[no_unique_address]] std::conditional_t<Capture, ast::detail::Records *, ast::detail::NoRecords> records{};
+    using Range = ast::detail::Range;
+    static Range range(const Token &token) { return {token.begin, token.end}; }
+    size_t begin() const {
+        if constexpr (Capture)
+            return tok().begin;
+        return 0;
+    }
+    void finish(const Node &n) const {
+        if constexpr (Capture)
+            (*records)[n].end = tokens[pos - 1].end;
+    }
+    void locate(const Node &n, size_t start) const {
+        if constexpr (Capture) {
+            (*records)[n].start = start;
+            finish(n);
+        }
+    }
+    void wrap(const Node &n, size_t start, Range label = {}) {
+        if constexpr (Capture) {
+            auto &rec = (*records)[n];
+            rec.wrappers = storage.create<ast::detail::Wrapper>(Range{rec.start, rec.end}, label, rec.wrappers);
+            locate(n, start);
+        }
+    }
+    void parameter(Node &fn, size_t start, Range name) {
+        if constexpr (Capture) {
+            auto &info = (*records)[fn];
+            info.params = storage.create<ast::detail::Parameter>(name, start, info.params);
+        }
+    }
     mutable TokenBuffer tokens;
     SyntaxArena &storage;
     std::string_view source, file;
@@ -368,6 +403,18 @@ class Parser {
         auto result = makeNode(k, token.line, text, &storage);
         if (token.begin < UINT32_MAX)
             result->sourceOffset = uint32_t(token.begin);
+        if constexpr (Capture) {
+            if ((records->positions.size() & 255) == 0 && records->interrupt &&
+                records->interrupt->load(std::memory_order_relaxed))
+                throw HostInterrupt();
+            if (records->positions.size() >= UINT32_MAX)
+                throw std::length_error("AST node limit exceeded");
+            result->sourceOffset = static_cast<uint32_t>(records->positions.size());
+            auto &rec = records->positions.emplace_back();
+            rec.start = token.begin;
+            rec.end = token.end;
+            rec.word = token.kind == TokenKind::Word;
+        }
         return result;
     }
     Tree tokenNode(const Token &position, K k, const Token &token) const {
@@ -383,7 +430,7 @@ class Parser {
     void appendStatement(Node &list, StatementSite site = StatementSite::List) {
         // Adjacent empty blocks have a single empty completion and introduce no bindings.
         // Keep the first block so that a following string cannot become a directive.
-        if (!list.children.empty() && list.children.back()->kind == K::Block &&
+        if (!Capture && !list.children.empty() && list.children.back()->kind == K::Block &&
             list.children.back()->children.empty() && at("{") &&
             tokens[pos + 1].kind == TokenKind::Punct && tokens[pos + 1].spelling() == "}") {
             pos += 2;
@@ -459,6 +506,7 @@ class Parser {
             appendStatement(*n);
             observeDirective(*n->children.back(), prologue);
         }
+        finish(*n);
         return n;
     }
     void formals(Node &fn) {
@@ -469,7 +517,10 @@ class Parser {
                 tokens.prepareFormal(pos);
             if (at(")"))
                 break;
+            const auto start = begin();
             fn.rest = take("...");
+            if constexpr (Capture)
+                parameter(fn, start, range(tok()));
             if (at("[") || at("{")) {
                 fn.ensureDetails().params.emplace_back();
                 fn.ensureDetails().parameterPatterns.resize(fn.details().params.size());
@@ -500,6 +551,7 @@ class Parser {
     static SourceStart sourceStart(const Token &token) { return {token.begin, token.line}; }
     Tree withSource(Tree fn, SourceStart start) {
         const auto &last = tokens[pos - 1];
+        locate(*fn, start.offset);
         auto &metadata = fn->ensureDetails();
         metadata.sourceText = source.substr(start.offset, last.end - start.offset);
         metadata.sourceLine = fn->kind == K::Class ? last.line : start.line;
@@ -561,6 +613,12 @@ class Parser {
                   const DynamicFunctionBoundaries *boundaries = nullptr) {
         ContextScope nested(context, {generator, async, true});
         auto f = node(K::Function, id);
+        if constexpr (Capture) {
+            auto &rec = (*records)[*f];
+            rec.bodyStart = tok().begin;
+            if (!id.empty())
+                rec.id = range(tokens[pos - 1]);
+        }
         f->declaration = decl;
         f->generator = generator;
         f->async = async;
@@ -608,7 +666,7 @@ class Parser {
             f->add(functionBlock());
         else {
             auto b = node(K::Block);
-            auto r = makeNode(K::Return, tok().line, {}, &storage);
+            auto r = Capture ? node(K::Return) : makeNode(K::Return, tok().line, {}, &storage);
             r->add(expr(2));
             b->add(std::move(r));
             f->add(std::move(b));
@@ -631,6 +689,10 @@ class Parser {
         return function(start, std::move(id), declaration, generator, async, boundaries);
     }
     Tree declareClass(Tree cls) const {
+        if constexpr (Capture) {
+            cls->declaration = true;
+            return cls;
+        }
         auto binding = node(K::Binding, cls->text);
         binding->declaration = true;
         binding->add(std::move(cls));
@@ -642,6 +704,8 @@ class Parser {
         EnableFlag strict(context.strict);
         const auto start = sourceStart(tokens[pos - 1]);
         auto cls = node(K::Class);
+        if constexpr (Capture)
+            (*records)[*cls].id = range(tok());
         if (!at("{") && !at("extends"))
             cls->text = storage.copyText(name());
         const bool restricted = cls->text == "eval" || cls->text == "arguments";
@@ -653,6 +717,8 @@ class Parser {
             cls->add(suffix(at("new") ? newExpression() : primary(), true));
         } else
             cls->add(node(K::Empty));
+        if constexpr (Capture)
+            (*records)[*cls].bodyStart = tok().begin;
         expect("{");
         bool constructor = false;
         while (!take("}")) {
@@ -672,6 +738,7 @@ class Parser {
                 ContextScope nested(context, {});
                 fn->add(functionBlock());
                 element->add(std::move(fn));
+                finish(*element);
                 cls->add(std::move(element));
                 continue;
             }
@@ -689,6 +756,8 @@ class Parser {
                 ++pos;
             }
             bool computed = take("[");
+            if constexpr (Capture)
+                (*records)[*element].computed = computed;
             std::string key;
             if (computed) {
                 bool outerIn = allowIn;
@@ -706,6 +775,12 @@ class Parser {
                     element->add(propertyLiteral(t));
                 else
                     fail("invalid class element name");
+                if constexpr (Capture) {
+                    auto &rec = (*records)[*element->children[0]];
+                    rec.start = t.begin;
+                    rec.end = t.end;
+                    rec.word = t.kind == TokenKind::Word;
+                }
                 if (key == "#constructor" && t.kind == TokenKind::PrivateName)
                     fail("invalid private name");
                 if (element->isStatic && key == "prototype")
@@ -752,6 +827,7 @@ class Parser {
                 element->add(std::move(fn));
                 semi();
             }
+            finish(*element);
             cls->add(std::move(element));
         }
         return withSource(std::move(cls), start);
@@ -781,7 +857,7 @@ class Parser {
     }
     Tree templateLiteral(bool tagged) {
         const auto kind = tok().kind;
-        if (!tagged && kind == TokenKind::Template)
+        if (!Capture && !tagged && kind == TokenKind::Template)
             return templatePart(false);
         auto literal = node(K::Template);
         literal->add(templatePart(tagged));
@@ -803,6 +879,8 @@ class Parser {
             if (asyncArrow && id.spelling() == "await")
                 fail("invalid async parameter");
             auto f = node(K::Function);
+            if constexpr (Capture)
+                parameter(*f, id.begin, range(id));
             f->ensureDetails().params.emplace_back(id.spelling());
             return arrowBody(std::move(f), asyncArrow, sourceStart(start));
         }
@@ -810,6 +888,15 @@ class Parser {
     }
     enum class PrimaryGoal { Operand, Assignment, Binding };
     Tree primary(PrimaryGoal goal = PrimaryGoal::Operand) {
+        if constexpr (Capture) {
+            const auto start = begin();
+            auto result = primaryImpl(goal);
+            locate(*result, start);
+            return result;
+        }
+        return primaryImpl(goal);
+    }
+    Tree primaryImpl(PrimaryGoal goal = PrimaryGoal::Operand) {
         const bool allowArrow = goal == PrimaryGoal::Assignment;
         // Reuse source spellings. Escaped token payloads need a stable copy
         // before lookahead reuses the token slot.
@@ -904,9 +991,11 @@ class Parser {
                 expect("=>");
                 return arrowBody(std::move(f), asyncArrow, start);
             }
+            const auto open = begin();
             expect("(");
             auto e = expressionWithIn();
             expect(")");
+            wrap(*e, open);
             e->parenthesized = true;
             e->directive = false;
             return e;
@@ -918,11 +1007,16 @@ class Parser {
             while (!take("]")) {
                 if (take(",")) {
                     a->add(node(K::Hole));
+                    if constexpr (Capture)
+                        locate(*a->children.back(), tokens[pos - 1].begin);
                     continue;
                 }
                 if (take("...")) {
                     auto spread = node(K::Spread);
+                    if constexpr (Capture)
+                        (*records)[*spread].start = tokens[pos - 1].begin;
                     spread->add(expr(2));
+                    finish(*spread);
                     a->add(std::move(spread));
                 } else
                     a->add(expr(2));
@@ -933,7 +1027,7 @@ class Parser {
                     break;
                 }
                 a->trailingComma = at("]");
-                if (a->children.size() == 32 && tok().kind == TokenKind::Number && depth < 40) {
+                if (!Capture && a->children.size() == 32 && tok().kind == TokenKind::Number && depth < 40) {
                     if (auto dense = numericArray(*a)) {
                         allowIn = outerIn;
                         return dense;
@@ -950,7 +1044,10 @@ class Parser {
             while (!take("}")) {
                 if (take("...")) {
                     auto spread = node(K::Spread);
+                    if constexpr (Capture)
+                        (*records)[*spread].start = tokens[pos - 1].begin;
                     spread->add(expr(2));
+                    finish(*spread);
                     obj->add(std::move(spread));
                     if (!take(",")) {
                         expect("}");
@@ -974,6 +1071,8 @@ class Parser {
                 }
                 bool shorthand = tok().kind == TokenKind::Word;
                 bool computed = at("[");
+                if constexpr (Capture)
+                    (*records)[*p].computed = computed;
                 if (take("[")) {
                     p->add(expr(2));
                     expect("]");
@@ -998,6 +1097,8 @@ class Parser {
                         p->text = "proto";
                     p->add(expr(2));
                 } else if (shorthand && !reservedHere(key)) {
+                    if constexpr (Capture)
+                        (*records)[*p].shorthand = true;
                     if (take("=")) {
                         p->text = "bindingDefault";
                         auto assignment = node(K::Assign, "=");
@@ -1008,6 +1109,7 @@ class Parser {
                         p->add(node(K::Name, key));
                 } else
                     fail("expected property value");
+                finish(*p);
                 obj->add(std::move(p));
                 if (!take(",")) {
                     expect("}");
@@ -1035,7 +1137,10 @@ class Parser {
             do {
                 if (take("...")) {
                     auto spread = node(K::Spread);
+                    if constexpr (Capture)
+                        (*records)[*spread].start = tokens[pos - 1].begin;
                     spread->add(expr(2));
+                    finish(*spread);
                     n.add(std::move(spread));
                 } else
                     n.add(expr(2));
@@ -1046,6 +1151,9 @@ class Parser {
         allowIn = outerIn;
     }
     Tree suffix(Tree left, bool call) {
+        size_t start = 0;
+        if constexpr (Capture)
+            start = (*records)[*left].start;
         bool chain = false;
         while (true) {
             const auto &next = tok();
@@ -1063,6 +1171,7 @@ class Parser {
                 auto tagged = node(K::TaggedTemplate);
                 tagged->add(std::move(left));
                 tagged->add(templateLiteral(true));
+                finish(*tagged->children[1]);
                 left = std::move(tagged);
             } else if (call && at("(")) {
                 auto m = node(K::Call);
@@ -1088,19 +1197,32 @@ class Parser {
                         ++pos;
                     } else
                         m->add(node(K::String, name(true)));
+                    if constexpr (Capture)
+                        locate(*m->children[1], tokens[pos - 1].begin);
                 }
                 left = std::move(m);
             } else
                 break;
+            locate(*left, start);
         }
         if (chain) {
             auto grouped = node(K::OptionalChain);
             grouped->add(std::move(left));
+            locate(*grouped, start);
             return grouped;
         }
         return left;
     }
     Tree newExpression() {
+        if constexpr (Capture) {
+            const auto start = begin();
+            auto result = newExpressionImpl();
+            locate(*result, start);
+            return result;
+        }
+        return newExpressionImpl();
+    }
+    Tree newExpressionImpl() {
         Guard guard(*this);
         expect("new");
         if (take(".")) {
@@ -1122,6 +1244,15 @@ class Parser {
             fail("invalid increment/decrement operand");
     }
     Tree prefix(PrimaryGoal goal = PrimaryGoal::Operand) {
+        if constexpr (Capture) {
+            const auto start = begin();
+            auto result = prefixImpl(goal);
+            locate(*result, start);
+            return result;
+        }
+        return prefixImpl(goal);
+    }
+    Tree prefixImpl(PrimaryGoal goal = PrimaryGoal::Operand) {
         Guard guard(*this);
         if (context.async && take("await")) {
             if (context.parameters)
@@ -1165,6 +1296,7 @@ class Parser {
     }
     Tree expr(int minimum = 1) {
         Guard guard(*this);
+        const auto start = begin();
         if (context.generator && at("yield")) {
             if (minimum > 2 || context.parameters)
                 fail("invalid yield expression");
@@ -1177,11 +1309,13 @@ class Parser {
                        !at(":") && tok().kind != TokenKind::End &&
                        tok().kind != TokenKind::TemplateMiddle && tok().kind != TokenKind::TemplateTail)
                 n->add(expr(2));
+            locate(*n, start);
             if (minimum > 1 || !take(","))
                 return n;
             auto seq = node(K::Sequence);
             seq->add(std::move(n));
             seq->add(expr());
+            locate(*seq, start);
             return seq;
         }
         // An arrow starts an AssignmentExpression. Unary operands and
@@ -1230,6 +1364,7 @@ class Parser {
                     failAt(leftConflict ? *n : *n->children[1],
                            grammar.quickJSCompatibility ? "expecting ';'" : "nullish coalescing requires grouping with && or ||");
             }
+            locate(*n, start);
             left = std::move(n);
         }
         return left;
@@ -1266,6 +1401,15 @@ class Parser {
     }
     using StatementVisitor = std::function<void(const Node &)>;
     Tree declaration(ResourceKind resource = ResourceKind::None, const StatementVisitor *visit = nullptr) {
+        if constexpr (Capture) {
+            const auto start = begin();
+            auto result = declarationImpl(resource, visit);
+            locate(*result, start);
+            return result;
+        }
+        return declarationImpl(resource, visit);
+    }
+    Tree declarationImpl(ResourceKind resource = ResourceKind::None, const StatementVisitor *visit = nullptr) {
         auto n = node(at("let") ? K::Let : (at("const") || resource != ResourceKind::None) ? K::Const : K::Var);
         n->resource = resource;
         if (resource == ResourceKind::Async)
@@ -1286,6 +1430,8 @@ class Parser {
                 n->continuedDeclaration = true;
             }
             auto item = node(K::Binding);
+            if constexpr (Capture)
+                (*records)[*item].id = range(tok());
             if (resource == ResourceKind::None && (at("[") || at("{"))) {
                 try {
                     item->setPattern(primary(PrimaryGoal::Binding));
@@ -1305,11 +1451,21 @@ class Parser {
                 if (item->details().pattern)
                     fail("destructuring declaration requires initializer");
             }
+            finish(*item);
             n->add(std::move(item));
         } while (take(","));
         return n;
     }
     Tree statement(StatementSite site = StatementSite::Nested, const StatementVisitor *visit = nullptr) {
+        if constexpr (Capture) {
+            const auto start = begin();
+            auto result = statementImpl(site, visit);
+            locate(*result, start);
+            return result;
+        }
+        return statementImpl(site, visit);
+    }
+    Tree statementImpl(StatementSite site = StatementSite::Nested, const StatementVisitor *visit = nullptr) {
         Guard guard(*this);
         bool declarationAllowed = site == StatementSite::List || site == StatementSite::ScriptList ||
                                   site == StatementSite::ModuleList || site == StatementSite::SwitchList;
@@ -1317,11 +1473,15 @@ class Parser {
             fail(grammar.quickJSCompatibility ? "unexpected token in expression: ''" : "unexpected end of input");
         if (tok().kind == TokenKind::Word && !reservedHere(tok().spelling()) && tokens[pos + 1].spelling() == ":" &&
             tokens[pos + 1].kind == TokenKind::Punct) {
+            Range labelSpan{};
+            if constexpr (Capture)
+                labelSpan = range(tok());
             auto label = name();
             expect(":");
             auto n = statement(declarationAllowed || site == StatementSite::ListLabel
                                    ? StatementSite::ListLabel
                                    : StatementSite::Nested);
+            wrap(*n, labelSpan.start, labelSpan);
             n->ensureDetails().labels.push_back(label);
             // A labelled string is not part of the Directive Prologue.
             if (n->kind == K::Expr)
@@ -1385,7 +1545,11 @@ class Parser {
             n->add(block());
             bool caught = take("catch");
             if (caught) {
+                if constexpr (Capture)
+                    (*records)[*n].bodyStart = tokens[pos - 1].begin;
                 if (take("(")) {
+                    if constexpr (Capture)
+                        (*records)[*n].id = range(tok());
                     if (at("[") || at("{"))
                         n->setPattern(primary(PrimaryGoal::Binding));
                     else
@@ -1404,6 +1568,8 @@ class Parser {
         if (at("break") || at("continue")) {
             auto n = node(at("break") ? K::Break : K::Continue);
             ++pos;
+            if constexpr (Capture)
+                (*records)[*n].id = range(tok());
             if (!tok().newline && tok().kind == TokenKind::Word && !reservedHere(tok().spelling()))
                 n->text = storage.copyText(name());
             semi();
@@ -1475,6 +1641,7 @@ class Parser {
                 expect(":");
                 while (!at("case") && !at("default") && !at("}"))
                     part->add(statement(StatementSite::SwitchList));
+                finish(*part);
                 n->add(std::move(part));
             }
             return n;
@@ -1720,6 +1887,15 @@ class Parser {
         context.async = grammar.mode == ScriptMode::Async;
         context.strict = module || grammar.strict;
     }
+    Tree recorded(ast::detail::Records &info, bool expression) requires Capture {
+        records = &info;
+        if (expression)
+            return expr();
+        auto root = script();
+        (*records)[*root].start = 0;
+        (*records)[*root].end = source.size();
+        return root;
+    }
     void readDeclaration(const DeclarationReader &consume) {
         Guard guard(*this);
         reader = &consume;
@@ -1838,115 +2014,5 @@ class Parser {
         return fn;
     }
 };
-// Statement arenas reset after each top-level node. Reuse a small set of
-// recently returned blocks until the pass has finished.
-class StatementPages final : public std::pmr::memory_resource {
-    struct Block {
-        void *address = nullptr;
-        size_t bytes = 0, alignment = 0;
-    };
-    std::array<Block, 4> blocks;
-    size_t remaining = 64 * 1024;
-    std::pmr::memory_resource *upstream = transientMemory();
-
-    void *do_allocate(size_t bytes, size_t alignment) override {
-        for (auto &block : blocks) {
-            if (!block.address || block.bytes != bytes || block.alignment != alignment)
-                continue;
-            remaining += bytes;
-            return std::exchange(block.address, nullptr);
-        }
-        return upstream->allocate(bytes, alignment);
-    }
-    void do_deallocate(void *address, size_t bytes, size_t alignment) override {
-        if (bytes <= remaining) {
-            for (auto &block : blocks) {
-                if (!block.address) {
-                    block = {address, bytes, alignment};
-                    remaining -= bytes;
-                    return;
-                }
-            }
-        }
-        upstream->deallocate(address, bytes, alignment);
-    }
-    bool do_is_equal(const std::pmr::memory_resource &other) const noexcept override { return this == &other; }
-
-  public:
-    ~StatementPages() override {
-        for (const auto &block : blocks)
-            if (block.address)
-                upstream->deallocate(block.address, block.bytes, block.alignment);
-    }
-};
 } // namespace
-void parseStreamedFunction(std::string_view source, std::string_view file, ParseOptions options,
-                           const DeclarationReader &consume) {
-    SyntaxTree storage;
-    Parser(source, file, storage.memory(), options).readDeclaration(consume);
-}
-void parseStatements(std::string_view source, std::string_view file, StatementPass pass, ParseOptions options,
-                     const std::function<void(const Node &)> &visit, ScriptPlan *plan) {
-    try {
-        alignas(Node) std::byte buffer[8192];
-        StatementPages pages;
-        SyntaxArena storage(buffer, sizeof(buffer), &pages);
-        Parser(source, file, storage, options).visitScript(pass, visit, plan);
-    } catch (const std::length_error &e) {
-        raiseSyntaxError(file, 1, e.what());
-    }
-}
-SyntaxTree parse(std::string_view source, std::string_view file, ParseOptions options) {
-    try {
-        SyntaxTree result;
-        result.root = Parser(source, file, result.memory(), options).script();
-        return result;
-    } catch (const std::length_error &e) {
-        raiseSyntaxError(file, 1, e.what());
-    }
-}
-SyntaxTree parseFunctionSource(std::string_view source, std::string_view file, bool declaration, ParseOptions options) {
-    try {
-        SyntaxTree result;
-        result.root = Parser(source, file, result.memory(), options).standaloneFunction(declaration);
-        return result;
-    } catch (const std::length_error &e) {
-        raiseSyntaxError(file, 1, e.what());
-    }
-}
-SyntaxTree parseDynamicFunction(std::string_view source, std::string_view file, DynamicFunctionBoundaries boundaries,
-                                ParseOptions options) {
-    try {
-        SyntaxTree result;
-        result.root = Parser(source, file, result.memory(), options).dynamicFunction(boundaries);
-        return result;
-    } catch (const std::length_error &e) {
-        raiseSyntaxError(file, 1, e.what());
-    }
-}
-bool scriptNeedsMoreInput(std::string_view source, std::string_view file, ParseOptions options) {
-    alignas(Node) std::byte buffer[4096];
-    SyntaxArena storage(buffer, sizeof(buffer), transientMemory());
-    try {
-        options.mode = ScriptMode::Async;
-        Parser(source, file, storage, options, false, true)
-            .visitScript(StatementPass::Complete, [](const Node &) {});
-    } catch (const IncompleteSource &) {
-        return true;
-    } catch (const MemoryLimitExceeded &) {
-        throw;
-    } catch (const Error &) {
-    } catch (const std::length_error &) {
-    }
-    return false;
-}
-ModuleSyntax parseModule(std::string_view source, std::string_view file, ParseOptions options) {
-    try {
-        ModuleSyntax result;
-        Parser(source, file, result.tree.memory(), options, true).module(result);
-        return result;
-    } catch (const std::length_error &e) {
-        raiseSyntaxError(file, 1, e.what());
-    }
-}
 } // namespace rockjs
