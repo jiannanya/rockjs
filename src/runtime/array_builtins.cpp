@@ -145,13 +145,6 @@ Value Machine::arrayBuiltin(Native n, Value self, std::span<const Value> args) {
             return Value::number(len);
         }
         if (n == N::Pop) {
-            if (o->flavor == Flavor::Array && len != 0 && len == o->elements.size() &&
-                o->elements.back().tag() != Tag::Empty && !o->properties().fields.contains("length")) {
-                auto value = o->elements.back();
-                o->elements.pop_back();
-                --o->length;
-                return value;
-            }
             if (!len) {
                 set(self, "length", Value::number(0));
                 return {};

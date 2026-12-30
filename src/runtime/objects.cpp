@@ -222,14 +222,14 @@ Value Machine::getIndex(Value base, Value key, std::optional<Signal> *escape) {
         if (o->flavor == Flavor::Array && i < o->elements.size() && !o->elements[i].is(Tag::Empty))
             return o->elements[i];
         if (o->flavor == Flavor::Proxy)
-            return proxyGet(o, numberText(i), base, -1, key);
+            return proxyGet(o, base, nullptr, -1, key);
     }
     if (base.is(Tag::Object) && key.is(Tag::String)) {
         auto *object = base.object();
         if (auto value = readForwardedField(object, key); !value.is(Tag::Empty))
             return value;
         if (object->flavor == Flavor::Proxy)
-            return proxyGet(object, propertyKey(key), base, -1, key);
+            return proxyGet(object, base, nullptr, -1, key);
         auto *shape = object->shape();
         if (shapeKeys && shape && !shape->nonEnumerable) {
             const auto &entry = (*shapeKeys)[shapeKeysSlot(*shape)];
@@ -242,7 +242,7 @@ Value Machine::getIndex(Value base, Value key, std::optional<Signal> *escape) {
             }
         }
         if (shape) {
-            const auto slot = shape->findFlatString(*key.stringCell());
+            const auto slot = computedOffset(shape, key.stringCell());
             if (slot >= 0)
                 return object->elements[slot];
         }
@@ -292,7 +292,7 @@ void Machine::setIndex(Value base, Value key, Value value, bool strict) {
     }
     if (base.is(Tag::Object) && key.is(Tag::String)) {
         if (auto *shape = base.object()->shape()) {
-            const auto slot = shape->findFlatString(*key.stringCell());
+            const auto slot = computedOffset(shape, key.stringCell());
             if (slot >= 0 && shape->writable(slot)) {
                 base.object()->elements.edit(heap.allocationBudget())[slot] = value;
                 return;
@@ -410,7 +410,7 @@ Value Machine::getNamed(Value base, int id, std::optional<Signal> *escape) {
             continue;
         }
         if (o->flavor == Flavor::Proxy)
-            return proxyGet(o, key, base, id);
+            return proxyGet(o, base, &key, id);
         if (o->flavor == Flavor::ModuleNamespace)
             return getFrom(o, key, base);
         if (o->flavor == Flavor::Array && key == "length")
@@ -547,7 +547,7 @@ Value Machine::getFrom(Object *o, const std::string &k, Value receiver) {
             continue;
         }
         if (o->flavor == Flavor::Proxy)
-            return proxyGet(o, k, receiver);
+            return proxyGet(o, receiver, &k);
         if (o->flavor == Flavor::ModuleNamespace) {
             auto result = own(o, k);
             return result.is(Tag::Empty) ? Value{} : result;
@@ -755,7 +755,7 @@ void clearElement(Object *object, uint32_t index, AllocationBudget &budget, bool
         // Deleting the last packed index shortens only the backing store.
         // Deleting an interior index switches subsequent writes to ordinary lookup.
         if (index + 1 == elements.size()) {
-            elements.pop_back();
+            elements.pop_back(budget);
             return;
         }
         if (!elements[index].is(Tag::Empty))

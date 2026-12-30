@@ -174,10 +174,15 @@ bool needsValueCheck(Object *target) {
 }
 } // namespace
 
-Value Machine::proxyGet(Object *proxy, const std::string &key, Value receiver, int atom, Value input) {
+Value Machine::proxyGet(Object *proxy, Value receiver, const std::string *property, int atom,
+                        Value input) {
+    // Computed callers supply an already coerced string or array index.
+    // Defer allocating the UTF-8 spelling until a lookup really needs it.
+    assert(property || input.is(Tag::String) || input.is(Tag::Number));
     ProxyTrap trap(*this, proxy, "get");
     if (trap.method.nullish())
-        return getFrom(trap.target.object(), key, receiver);
+        return property ? getFrom(trap.target.object(), *property, receiver)
+                        : getFrom(trap.target.object(), key(input), receiver);
     // After the handler lookup, a forwarded read of an own data slot
     // satisfies the invariant even for fixed properties. A miss or a hole
     // still needs the original receiver, property key and trap invocation.
@@ -189,7 +194,15 @@ Value Machine::proxyGet(Object *proxy, const std::string &key, Value receiver, i
         checkNativeStack();
         if (record) {
             auto *shape = target->shape();
-            const int slot = atom >= 0 ? shapedOffset(shape, atom) : shape->find(key);
+            int slot;
+            if (atom >= 0)
+                slot = shapedOffset(shape, atom);
+            else if (property)
+                slot = shape->find(*property);
+            else if (input.is(Tag::String))
+                slot = computedOffset(shape, input.stringCell());
+            else
+                slot = shape->find(numberText(input.asNumber()));
             if (slot >= 0)
                 return target->elements[slot];
         } else {
@@ -198,6 +211,12 @@ Value Machine::proxyGet(Object *proxy, const std::string &key, Value receiver, i
                 return target->elements[i];
         }
     }
+    std::string converted;
+    if (!property) {
+        converted = key(input);
+        property = &converted;
+    }
+    const auto &key = *property;
     // Named bytecode already has a rooted literal. Computed keys may
     // supply a string directly or a canonical unsigned array index.
     Value name;

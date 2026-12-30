@@ -72,10 +72,10 @@ class StringBuilder {
     }
     Value finish(Machine &machine) && {
         // The final string owns the buffer and is charged for its capacity.
-        // Don't retain a large estimate when later rows were much smaller.
+        // Release substantial slack after an overestimate or geometric growth.
         std::visit(
             [](auto &buffer) {
-                if (buffer.capacity() > 4096 && buffer.size() < buffer.capacity() / 2)
+                if (buffer.capacity() > 4096 && buffer.capacity() - buffer.size() > buffer.size() / 4)
                     buffer.shrink_to_fit();
             },
             text);

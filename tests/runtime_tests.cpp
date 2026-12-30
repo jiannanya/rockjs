@@ -520,13 +520,159 @@ void packedArrays(rockjs::RunOptions options) {
     )JS");
 }
 
+void propertyAndStringPaths(rockjs::RunOptions options) {
+    Context ctx(std::cout, options);
+    ctx.run(R"JS(
+        function verify(ok, message) { if(!ok) throw new Error(message); }
+        const fields={a:1,b:2,"é🙂":3}, names=["a","b","é🙂"];
+        const proxy=new Proxy(fields,{get(t,k,r){return Reflect.get(t,k,r)}});
+        function lookup() {
+            for(let i=0;i<300;i++) {
+                const key=names[i%3], n=i+7;
+                fields[key]=n;
+                verify(proxy[key]===n && fields[key]===n,"computed field");
+            }
+        }
+        lookup();
+        delete fields.a;
+        fields.a=9;
+        lookup();
+        const index=new Proxy({"0":4},{});
+        verify(index[-0]===4 && index["0"]===4,"canonical index");
+        let calls=0;
+        const changing=new Proxy(fields,{get get(){
+            calls++;
+            Object.defineProperty(fields,"b",{get(){return this.a+1},configurable:true});
+            return Reflect.get;
+        }});
+        verify(changing[names[1]]===fields.a+1 && calls===2,"handler changed layout");
+        Object.defineProperty(fields,"a",{value:17,writable:false});
+        verify(proxy[names[0]]===17 && proxy[names[1]]===18,"getter receiver");
+        verify(!Reflect.set(fields,names[0],2),"read-only slot");
+        for(const n of [-0,0,7,1023,1024,-12345,0.125,1e-7,1e21,Infinity,-Infinity,NaN]) {
+            const digits=String(n);
+            for(const text of ["","é","中文🙂","A".repeat(48),"x".repeat(49)])
+                verify(n+text===digits+text && text+n===text+digits,"number join");
+        }
+
+        const text="é\t\u0000\n\\\"中文\uD800🙂\uDC00";
+        const rows=Array.from({length:16},(_,i)=>({
+            opt:i%2?undefined:i, skipped:Symbol(), text, nested:{i}, tail:undefined}));
+        const expected=JSON.stringify(rows, (k,v)=>v);
+        verify(JSON.stringify(rows)===expected && JSON.parse(expected)[3].text===text,"quoted rows");
+        const blank=Array.from({length:8},()=>({x:undefined,y:Symbol()}));
+        verify(JSON.stringify(blank)==='[{},{},{},{},{},{},{},{}]',"empty rows");
+        rows[10]={"a\n\"":"é","名":"中","5":null};
+        Object.defineProperty(rows[13],"text",{get(){calls++;return 1}});
+        rows[15].toJSON=()=>{calls++;return 2};
+        calls=0;
+        const copy=JSON.parse(JSON.stringify(rows));
+        verify(calls===2 && copy[10]['a\n"']==="é" && copy[13].text===1 && copy[15]===2,"fallback");
+        const numbers=Array.from({length:5000},(_,i)=>i%103===0?NaN:i%53===0?-0:i%47===0?i/7:
+            i%5===0?-2147483648:i%7===0?2147483647:i);
+        verify(JSON.stringify(numbers)===JSON.stringify(numbers,(k,v)=>v),"numeric chunks");
+        function freshKeys(i) {
+            const k=String.fromCharCode(97+i%3)+"x";
+            const rec={ax:3,bx:4,cx:5};
+            const target=new Proxy(rec,{get(t,k){return t[k]}});
+            return rec[k]+target[k];
+        }
+    )JS");
+    auto record = ctx.evaluateScript("globalThis.record={a:1,b:2}; record");
+    for (int i = 0; i < 4; ++i)
+        check(keys(ctx, record, i % 2) == std::vector<std::string>{"a", "b"}, "cached names");
+    auto retained = ctx.ownPropertyKeys(record);
+    ctx.run("Object.defineProperty(record,'b',{enumerable:false}); record.c=3");
+    check(keys(ctx, record, true) == std::vector<std::string>{"a", "c"} &&
+              keys(ctx, record, false) == std::vector<std::string>{"a", "b", "c"},
+          "hidden after cached names");
+    ctx.run("delete record.a;record.a=5");
+    check(keys(ctx, record, true) == std::vector<std::string>{"c", "a"}, "new property order");
+    for (int i = 0; i < 12; ++i) {
+        ctx.collectGarbage();
+        check(ctx.evaluateScript("freshKeys(" + std::to_string(i) + ")").asNumber() == 6 + 2 * (i % 3),
+              "keys after GC");
+    }
+    check(retained[0].asString() == u"a" && retained[1].asString() == u"b", "retained names");
+}
+
+void numericSearch(rockjs::RunOptions options) {
+    Context ctx(std::cout, options);
+    ctx.run(R"JS(
+        function check(ok){if(!ok)throw new Error("numeric search")}
+        const data=Array.from({length:131},(_,i)=>i+0.5);
+        for(let i=0;i<data.length;i++) {
+            check(data.indexOf(i+0.5)===i && data.lastIndexOf(i+0.5)===i);
+            check(data.indexOf(i+0.5,i+1)===-1 && data.includes(i+0.5,i-131));
+        }
+        data[35]=-0;data[77]=NaN;
+        check(data.indexOf(0)===35 && data.lastIndexOf(+0)===35);
+        check(data.includes(NaN) && data.indexOf(NaN)===-1);
+        data[90]=new Float64Array([1234])[0];
+        check(data.indexOf(1234)===90 && data.lastIndexOf(1234)===90);
+        check(data.lastIndexOf(1.5,-200)===-1 && data.indexOf(1.5,Infinity)===-1);
+        let hits=0;
+        const proto=Object.create(Array.prototype);
+        Object.defineProperty(proto,"64",{get(){hits++;return 42}});
+        Object.setPrototypeOf(data,proto);
+        delete data[64];
+        check(data.indexOf(42)===64 && data.lastIndexOf(42)===64 && hits===2);
+        check(data.includes(42,65)===false && hits===2);
+        const shortened=[1,2,3];
+        check(shortened.lastIndexOf(1,{valueOf(){shortened.length=1;return 2}})===0);
+        const literal=()=>[1,2,3,4,5,6];
+        const a=literal(), b=literal();
+        check(a.pop()===6 && a.length===5 && b[5]===6);
+        const fixed=Object.freeze([1,2]);
+        let threw=false;
+        try{fixed.pop()}catch(e){threw=e instanceof TypeError}
+        check(threw && fixed.length===2);
+    )JS");
+}
+
+void argumentLifetimes(rockjs::RunOptions options) {
+    Context ctx(std::cout, options);
+    Context other(std::cout, options);
+    auto held = ctx.makeNumber(-0.);
+    const auto sum = ctx.evaluateScript("(...args)=>args.reduce((n,v)=>n+v,0)");
+    for (size_t n : {0, 1, 2, 3, 4, 5, 12}) {
+        std::vector<Handle> input;
+        for (size_t i = 0; i < n; ++i)
+            input.push_back(ctx.makeNumber(i + 1));
+        const auto expected = n * (n + 1) / 2;
+        auto callback = ctx.makeFunction(
+            u"sum", 0, input,
+            [&](const auto &, std::span<const Handle> args, std::span<const Handle> data) {
+                input.clear();
+                ctx.collectGarbage();
+                check(args.size() == n && data.size() == n, "callback argument count");
+                for (size_t i = 0; i < n; ++i)
+                    check(args[i].asNumber() == i + 1 && data[i].asNumber() == i + 1, "callback pins");
+                return ctx.call(sum, args);
+            });
+        auto saved = ctx.call(callback, input);
+        ctx.collectGarbage();
+        for (int i = 0; i < 32; ++i)
+            ctx.makeNumber(i);
+        check(saved.asNumber() == expected && std::signbit(held.asNumber()), "number handles");
+        input.assign(n, ctx.makeNumber(1));
+        input.push_back(other.makeNumber(2));
+        expect<rockjs::Error>([&] { ctx.call(sum, input); }, "foreign argument");
+    }
+}
+
 void storage(rockjs::RunOptions options) {
     options.memoryLimit = 4 << 20;
     Context ctx(std::cout, options);
     ctx.run("let cache = Array.from({length:32768},(_,i)=>i)");
     ctx.collectGarbage();
     const auto before = ctx.memoryUsage();
-    ctx.run("cache.length=8");
+    ctx.run("while(cache.length>8) cache.pop()");
+    ctx.collectGarbage();
+    check(before.heap.denseElements > ctx.memoryUsage().heap.denseElements + 200000 &&
+              ctx.evaluateScript("cache[7]").asNumber() == 7,
+          "release popped storage");
+    ctx.run("cache=Array.from({length:32768},(_,i)=>i); cache.length=8");
     ctx.collectGarbage();
     auto after = ctx.memoryUsage();
     check(before.heap.denseElements > after.heap.denseElements + 200000 &&
@@ -629,8 +775,13 @@ int main() {
             dataPaths(options);
             conversions(options);
             hostLifetime(options);
+            argumentLifetimes(options);
+            propertyAndStringPaths(options);
+            numericSearch(options);
             options.stackSize = 0;
             options.quickJSCompatibility = true;
+            propertyAndStringPaths(options);
+            numericSearch(options);
             conversions(options);
             proxies(options);
         }

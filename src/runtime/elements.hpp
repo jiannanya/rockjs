@@ -49,6 +49,9 @@ class DenseElements {
             allocation::release(const_cast<Value *>(external.data));
         }
     }
+    bool oversized(size_t size) const {
+        return capacity >= 4096 && size <= capacity / 8;
+    }
     void ensureWritable(AllocationBudget &, size_t required, size_t capacityHint = UINT32_MAX);
 
   public:
@@ -135,8 +138,11 @@ class DenseElements {
         std::construct_at(owned() + length, value);
         ++length;
     }
-    void pop_back() {
-        --length;
+    void pop_back(AllocationBudget &allocations) {
+        if (oversized(length - 1)) [[unlikely]]
+            resize(allocations, length - 1);
+        else
+            --length;
     }
     void erase(AllocationBudget &, size_t offset);
     void append(AllocationBudget &, std::span<const Value> values);

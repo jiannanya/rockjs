@@ -5,6 +5,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <iterator>
 #include <new>
 #include <stdexcept>
 #include <type_traits>
@@ -38,32 +39,69 @@ constexpr size_t numberArrayReserveThreshold = 4096;
 void appendJsonNumbers(StringBuilder &out, std::span<const Value> values) {
     if (values.empty())
         return;
-    const auto appendAfterFirst = [&](std::span<const Value> items) {
-        for (auto item : items) {
-            out += u',';
-            appendJsonNumber(out, item.asNumber());
-        }
-    };
     appendJsonNumber(out, values.front().asNumber());
     values = values.subspan(1);
     if (values.size() >= numberArrayReserveThreshold - 1) {
-        constexpr size_t sample = 128, maxHint = 8 * 1024 * 1024;
-        const auto start = out.size();
-        appendAfterFirst(values.first(sample));
-        values = values.subspan(sample);
-        const auto size = out.size();
-        const auto average = (size - start + sample - 1) / sample;
-        if (size < maxHint && values.size() <= (maxHint - size) / average)
-            out.reserveHint(size + values.size() * average);
+        // Sample throughout the range so a short initial run of integers
+        // doesn't cause an extra doubling when later values have more digits.
+        constexpr size_t samples = 32, maxHint = 8 * 1024 * 1024;
+        size_t total = 0;
+        NumberTextBuffer digits;
+        for (size_t i = 0; i < samples; ++i) {
+            double n = values[(values.size() / samples) * i].asNumber();
+            total += 1 + (std::isfinite(n) ? numberText(n, digits).size() : 4);
+        }
+        const auto average = (total + samples - 1) / samples;
+        if (out.size() < maxHint && values.size() <= (maxHint - out.size()) / average)
+            out.reserveHint(out.size() + values.size() * average);
     }
-    appendAfterFirst(values);
+    // Batch decimal integers directly into a small byte buffer. The
+    // longest signed int32 spelling plus its delimiter needs 12 bytes.
+    char chunk[512];
+    auto *next = chunk;
+    for (auto item : values) {
+        const auto number = item.asNumber();
+        if (number >= INT32_MIN && number <= INT32_MAX && std::trunc(number) == number) {
+            if (std::end(chunk) - next < 12) {
+                out += std::string_view(chunk, next);
+                next = chunk;
+            }
+            *next++ = ',';
+            next = std::to_chars(next, std::end(chunk), int32_t(number)).ptr;
+        } else {
+            if (next != chunk) {
+                out += std::string_view(chunk, next);
+                next = chunk;
+            }
+            out += u',';
+            appendJsonNumber(out, number);
+        }
+    }
+    if (next != chunk)
+        out += std::string_view(chunk, next);
 }
 
-void appendQuoted(StringBuilder &out, std::u16string_view s) {
+template <class Char> void appendQuoted(StringBuilder &out, std::basic_string_view<Char> s) {
     out += u'"';
     static constexpr char16_t hex[] = u"0123456789abcdef";
-    for (size_t i = 0; i < s.size(); i++) {
-        auto c = s[i];
+    // Emit whole runs, including valid surrogate pairs, without widening
+    // Latin-1 input or checking the output representation on every unit.
+    size_t start = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const auto c = char16_t(static_cast<std::make_unsigned_t<Char>>(s[i]));
+        if (c >= 32 && c != '"' && c != '\\') {
+            if (c < 0xd800 || c > 0xdfff)
+                continue;
+            if constexpr (sizeof(Char) > 1) {
+                if (c <= 0xdbff && i + 1 < s.size() && s[i + 1] >= 0xdc00 && s[i + 1] <= 0xdfff) {
+                    ++i;
+                    continue;
+                }
+            }
+        }
+        if (i != start)
+            out += s.substr(start, i - start);
+        start = i + 1;
         switch (c) {
         case '"':
             out += "\\\"";
@@ -87,32 +125,27 @@ void appendQuoted(StringBuilder &out, std::u16string_view s) {
             out += "\\t";
             break;
         default:
-            if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.size() && s[i + 1] >= 0xdc00 &&
-                s[i + 1] <= 0xdfff) {
-                out += c;
-                out += s[++i];
-            } else if (c < 32 || (c >= 0xd800 && c <= 0xdfff)) {
-                out += "\\u";
-                for (int n = 12; n >= 0; n -= 4)
-                    out += hex[(c >> n) & 15];
-            } else
-                out += c;
+            out += "\\u";
+            for (int n = 12; n >= 0; n -= 4)
+                out += hex[(c >> n) & 15];
         }
     }
+    if (start < s.size())
+        out += s.substr(start);
     out += u'"';
+}
+
+void appendQuoted(StringBuilder &out, const std::u16string &text) {
+    appendQuoted(out, std::u16string_view(text));
 }
 
 bool appendPrimitive(StringBuilder &out, Value value) {
     switch (value.tag()) {
     case Tag::String: {
         auto *string = value.stringCell();
-        if (const auto bytes = string->latin1View();
-            bytes && std::ranges::all_of(
-                         *bytes, [](unsigned char c) { return c >= 32 && c != '"' && c != '\\'; })) {
-            out += u'"';
-            out += *bytes;
-            out += u'"';
-        } else {
+        if (const auto bytes = string->latin1View())
+            appendQuoted(out, *bytes);
+        else {
             std::u16string scratch;
             appendQuoted(out, string->view(scratch));
         }
@@ -149,11 +182,34 @@ class PlainJsonWriter {
     std::array<Object *, 32> ancestors;
     StringBuilder output;
 
+    // Compile one repeated set of simple keys for this traversal. The
+    // plan is immutable once published, even across recursive calls.
+    const Shape *layout = nullptr;
+    std::array<char, 256> prefixes;
+    std::array<uint16_t, Shape::maxFields + 1> offsets;
+    void prepare(const Shape *shape) {
+        if (!shape || shape->size > Shape::maxFields || shape->indexed || shape->nonEnumerable)
+            return;
+        size_t at = prefixes.size();
+        offsets[shape->size] = at;
+        for (auto *field = shape; field->parent; field = field->parent) {
+            const auto &key = field->key;
+            if (!field->simpleJsonKey || key == "toJSON" || key.size() + 4 > at)
+                return;
+            prefixes[--at] = ':';
+            prefixes[--at] = '"';
+            at -= key.size();
+            std::copy(key.begin(), key.end(), prefixes.begin() + at);
+            prefixes[--at] = '"';
+            prefixes[--at] = ',';
+            offsets[field->size - 1] = at;
+        }
+        layout = shape;
+    }
     bool write(Value value, size_t depth) {
-        if (appendPrimitive(output, value))
-            return true;
-        if (!value.is(Tag::Object))
-            return false;
+        return appendPrimitive(output, value) || (value.is(Tag::Object) && writeObject(value, depth));
+    }
+    bool writeObject(Value value, size_t depth) {
         if (rawJson(value)) {
             appendRaw(output, value);
             return true;
@@ -173,6 +229,10 @@ class PlainJsonWriter {
                 output += u']';
                 return true;
             }
+            if (!layout && elements.size() >= 8 && elements[0].is(Tag::Object) &&
+                elements[1].is(Tag::Object) &&
+                elements[0].object()->shape() == elements[1].object()->shape())
+                prepare(elements[0].object()->shape());
             size_t written = 0;
             for (const auto item : elements) {
                 if (item.is(Tag::Empty))
@@ -205,7 +265,23 @@ class PlainJsonWriter {
             (object->prototype && object->prototype != objectPrototype) || !object->shape() ||
             object->shape()->indexed || object->shape()->nonEnumerable)
             return false;
-        std::array<const Shape *, 32> fields;
+        if (object->shape() == layout) {
+            output += u'{';
+            bool first = true;
+            for (size_t i = 0; i < layout->size; ++i) {
+                const auto item = object->elements[i];
+                if (omitted(item))
+                    continue;
+                const size_t begin = offsets[i] + size_t(first);
+                output += std::string_view(prefixes.data() + begin, offsets[i + 1] - begin);
+                first = false;
+                if (!write(item, depth + 1))
+                    return false;
+            }
+            output += u'}';
+            return true;
+        }
+        std::array<const Shape *, Shape::maxFields> fields;
         if (object->shape()->size > fields.size())
             return false;
         for (auto *shape = object->shape(); shape->parent; shape = shape->parent) {

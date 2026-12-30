@@ -879,6 +879,21 @@ class Machine {
     };
     LookupCache<ShapeEntry, 512> shapeCache{};
     int shapedOffset(Shape *, int);
+    // Strings are immutable. Keep only a weak identity and a shape-relative
+    // slot, never the property value. A different shape must miss.
+    struct ComputedField {
+        const String *name = nullptr;
+        const Shape *shape = nullptr;
+        int offset = -1;
+    };
+    LookupCache<ComputedField, 16> computedFields;
+    int computedOffset(const Shape *shape, const String *name) {
+        const auto bits = reinterpret_cast<uintptr_t>(name);
+        auto &entry = computedFields[(bits >> 4) ^ (bits >> 10)];
+        if (entry.name != name || entry.shape != shape)
+            entry = {name, shape, shape->findFlatString(*name)};
+        return entry.offset;
+    }
     struct ShapeKeys {
         const Shape *shape = nullptr;
         LiteralValues *values = nullptr;
@@ -1668,7 +1683,8 @@ class Machine {
     Value proxyBuiltin(Native, Object *, std::span<const Value>, bool);
     Value proxyCall(Object *, Value, std::span<const Value>, Object *newTarget);
     Value keyValue(const std::string &);
-    Value proxyGet(Object *, const std::string &, Value, int atom = -1, Value input = Value::empty());
+    Value proxyGet(Object *, Value receiver, const std::string *name, int atom = -1,
+                   Value input = Value::empty());
     // The trap can forward the same string via target[key] or Reflect.get.
     // Cache only its conversion for the duration of the call, never a slot
     // or a value. Re-check the current layout on every read.

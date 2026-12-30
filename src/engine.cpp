@@ -222,7 +222,15 @@ struct Context::State : std::enable_shared_from_this<State>, PromiseRejectionObs
     uint32_t lastHostObjectType = 0;
     std::unique_ptr<std::unordered_set<uint32_t>> hostTypesWithNullPrototype;
     std::array<std::shared_ptr<ValueHandle::Root>, 4> primitiveRoots;
-    std::shared_ptr<ValueHandle::Root> numberRoot;
+    std::array<std::shared_ptr<ValueHandle::Root>, 3> numberRoots;
+    // A single small record layout is enough for row-by-row host loops.
+    // Cache only immutable name handles, never the object or its fields.
+    const Shape *lastKeyShape = nullptr;
+    std::vector<ValueHandle> lastKeys;
+    void forgetKeys() {
+        lastKeys.clear();
+        lastKeyShape = nullptr;
+    }
     PromiseRejectionTracker rejectionTracker;
     void observeRejection(Value promise, Value reason, bool handled) noexcept override;
     struct Operation {
@@ -238,9 +246,23 @@ struct Context::State : std::enable_shared_from_this<State>, PromiseRejectionObs
         ~Operation() { evaluating = nested; }
     };
     struct Arguments {
+        // Snapshot and pin the inputs even if a reentrant callback replaces
+        // the caller's handles. Keep common calls entirely on the stack.
+        static constexpr size_t inlineCount = 4;
+        std::array<std::shared_ptr<ValueHandle::Root>, inlineCount> pins;
+        std::array<Value, inlineCount> local;
         std::vector<std::shared_ptr<ValueHandle::Root>> roots;
         std::vector<Value> values;
+        size_t count;
         Arguments(const std::shared_ptr<State> &, std::span<const ValueHandle>);
+        std::span<const Value> view() const {
+            return {count <= inlineCount ? local.data() : values.data(), count};
+        }
+        std::vector<Value> takeValues() {
+            if (count <= inlineCount)
+                return {local.begin(), local.begin() + count};
+            return std::move(values);
+        }
     };
     struct NativeBridge final : HostCallable {
         std::weak_ptr<State> owner;
@@ -391,12 +413,18 @@ Context::ValueHandle Context::State::retain(const std::shared_ptr<State> &owner,
     // Reuse only an unobserved, non-traced root. Encoded NaNs that own
     // a heap word still need an independent link in the root list.
     if (tag == Tag::Number && !value.needsTracing()) {
-        auto &slot = owner->numberRoot;
-        if (slot.use_count() == 1)
-            slot->stored.value = value;
+        // Two operands and their result can coexist in a native call.
+        // Keep the last slot available for streaming even when earlier
+        // handles are held for the lifetime of the context.
+        auto &slots = owner->numberRoots;
+        auto slot = slots.begin();
+        while (slot != slots.end() - 1 && slot->use_count() > 1)
+            ++slot;
+        if (slot->use_count() == 1)
+            (*slot)->stored.value = value;
         else
-            slot = std::make_shared<ValueHandle::Root>(owner, value);
-        return ValueHandle(slot);
+            *slot = std::make_shared<ValueHandle::Root>(owner, value);
+        return ValueHandle(*slot);
     }
     return ValueHandle(std::make_shared<ValueHandle::Root>(owner, value));
 }
@@ -412,7 +440,16 @@ void Context::State::observeRejection(Value promise, Value reason, bool handled)
     }
     callbackDepth = previousDepth;
 }
-Context::State::Arguments::Arguments(const std::shared_ptr<State> &owner, std::span<const ValueHandle> arguments) {
+Context::State::Arguments::Arguments(const std::shared_ptr<State> &owner,
+                                     std::span<const ValueHandle> arguments)
+    : count(arguments.size()) {
+    if (count <= inlineCount) {
+        for (size_t i = 0; i < count; ++i) {
+            pins[i] = arguments[i].requireOwner(owner);
+            local[i] = pins[i]->stored.value;
+        }
+        return;
+    }
     roots.reserve(arguments.size());
     values.reserve(arguments.size());
     for (const auto &argument : arguments) {
@@ -447,11 +484,21 @@ Value Context::State::invokeNative(Machine &vm, const std::weak_ptr<State> &owne
                 retained.push_back(retain(context, value));
             return retained;
         };
-        const auto values = retainValues(arguments);
-        if constexpr (std::is_same_v<Callback, NativeDataCallback>)
-            return callback(self, values, retainValues(data)).requireOwner(context)->stored.value;
-        else
-            return callback(self, values).requireOwner(context)->stored.value;
+        auto invoke = [&](std::span<const ValueHandle> values) {
+            if constexpr (std::is_same_v<Callback, NativeDataCallback>)
+                return callback(self, values, retainValues(data)).requireOwner(context)->stored.value;
+            else
+                return callback(self, values).requireOwner(context)->stored.value;
+        };
+        if (arguments.size() <= Arguments::inlineCount) {
+            ValueHandle local[] = {ValueHandle(nullptr), ValueHandle(nullptr), ValueHandle(nullptr),
+                                   ValueHandle(nullptr)};
+            static_assert(std::size(local) == Arguments::inlineCount);
+            for (size_t i = 0; i < arguments.size(); ++i)
+                local[i] = retain(context, arguments[i]);
+            return invoke({local, arguments.size()});
+        }
+        return invoke(retainValues(arguments));
     } catch (const ScriptException &exception) {
         auto root = exception.value().root;
         if (root && root->owner.lock() == context)
@@ -528,9 +575,12 @@ void Context::State::withScriptEffects(const std::shared_ptr<State> &owner, std:
         if (!operation.nested) {
             // The next VM instruction may never arrive in a host-only
             // loop. At this boundary all incoming handles are still rooted.
-            if (vm.heap.due())
+            if (vm.heap.due()) {
+                forgetKeys();
                 vm.collect();
-            vm.installHostGlobals();
+            }
+            if (vm.standardLibrary && !vm.installedHostGlobals)
+                vm.installHostGlobals();
         }
         perform(vm);
         if (!operation.nested) {
@@ -583,7 +633,9 @@ const Context::ValueHandle::Root &Context::ValueHandle::checked() const {
     return *root;
 }
 std::shared_ptr<Context::ValueHandle::Root> Context::ValueHandle::requireOwner(const std::shared_ptr<State> &state) const {
-    if (!root || root->owner.lock() != state)
+    // The caller already pins its State. Compare control blocks without
+    // acquiring a second strong reference to the handle's weak owner.
+    if (!root || !state || root->owner.owner_before(state) || state.owner_before(root->owner))
         throw Error("JavaScript value belongs to a different or closed context");
     return root;
 }
@@ -742,6 +794,7 @@ void Context::run(const CompiledCode &code) {
     state->run(code.entry, code.filename, code.module, vm);
 }
 void Context::collectGarbage() {
+    state->forgetKeys();
     auto &vm = *state->session.machine;
     vm.heap.requestCollection();
     if (state->evaluating)
@@ -775,7 +828,7 @@ void Context::enqueueJob(const ValueHandle &function, std::span<const ValueHandl
     State::Arguments input(state, arguments);
     State::Operation operation(*state, state->callbackDepth != 0);
     auto &vm = *state->session.machine;
-    const auto values = input.values.empty() ? Value{} : vm.array(input.values);
+    const auto values = input.view().empty() ? Value{} : vm.array(input.view());
     vm.enqueueJob({PromiseJob::Kind::HostCall, values, callable, {}});
 }
 bool Context::executePendingJob() {
@@ -1105,13 +1158,31 @@ std::vector<Context::ValueHandle> Context::ownPropertyKeys(const ValueHandle &ha
             object->flavor == Flavor::Plain && !object->primitiveWrapper) {
             if (kind == PropertyKeyKind::Symbol)
                 return;
+            if (owner->lastKeyShape == shape && !owner->lastKeys.empty()) {
+                result = owner->lastKeys;
+                return;
+            }
             // Shape keys are ordinary strings in insertion order. Avoid
             // constructing intermediate names and re-reading descriptors.
             RecordLayout layout;
             layout.reset(shape, enumerableOnly);
             result.reserve(layout.count);
-            for (size_t i = 0; i < layout.count; ++i)
-                result.push_back(State::retain(owner, vm.keyValue(layout[i].key)));
+            bool cacheable = shape->size <= 8 && !shape->nonEnumerable;
+            for (size_t i = 0; i < layout.count; ++i) {
+                const auto &name = layout[i].key;
+                cacheable &= name.size() < 32;
+                result.push_back(State::retain(owner, vm.keyValue(name)));
+            }
+            // Wait for a repeat before retaining handles. Hidden fields
+            // require distinct filtered and unfiltered key lists.
+            if (cacheable) {
+                if (owner->lastKeyShape == shape)
+                    owner->lastKeys = result;
+                else {
+                    owner->lastKeys.clear();
+                    owner->lastKeyShape = shape;
+                }
+            }
             return;
         }
         auto names = vm.keys(object, false, kind != PropertyKeyKind::String);
@@ -1370,9 +1441,12 @@ Context::ValueHandle Context::call(const ValueHandle &function, std::span<const 
     auto callee = function.requireOwner(state);
     auto self = receiver ? receiver->requireOwner(state) : nullptr;
     State::Arguments input(state, arguments);
-    return state->capture(state, {}, [&](Machine &vm) {
-        return vm.call(callee->stored.value, self ? self->stored.value : Value{}, input.values);
-    }, true);
+    return state->capture(
+        state, {},
+        [&](Machine &vm) {
+            return vm.call(callee->stored.value, self ? self->stored.value : Value{}, input.view());
+        },
+        true);
 }
 Context::ValueHandle Context::construct(const ValueHandle &function, std::span<const ValueHandle> arguments,
                                         const ValueHandle *newTarget) {
@@ -1382,7 +1456,7 @@ Context::ValueHandle Context::construct(const ValueHandle &function, std::span<c
     return state->capture(state, {}, [&](Machine &vm) {
         if (!vm.constructible(callee->stored.value) || !vm.constructible(target->stored.value))
             vm.error("TypeError", "value is not a constructor");
-        return vm.constructWithTarget(callee->stored.value, target->stored.value.object(), input.values);
+        return vm.constructWithTarget(callee->stored.value, target->stored.value.object(), input.view());
     }, true);
 }
 Context::ValueHandle Context::State::createNative(std::u16string_view name, int arity, NativeCallback callback,
@@ -1404,7 +1478,8 @@ Context::ValueHandle Context::makeFunction(std::u16string_view name, int arity, 
         throw Error("native function requires a callback and nonnegative arity");
     State::Arguments held(state, data);
     return state->create(state, [&](Machine &vm) {
-        auto *bridge = vm.heap.make<State::NativeDataBridge>(state, std::move(callback), std::move(held.values));
+        auto *bridge =
+            vm.heap.make<State::NativeDataBridge>(state, std::move(callback), held.takeValues());
         vm.heap.chargeStorage(bridge->data.capacity() * sizeof(Value));
         return vm.makeHostFunction(utf8(name), arity, bridge);
     });
@@ -1426,7 +1501,7 @@ Context::ValueHandle Context::makeArray(std::span<const ValueHandle> items) {
     if (items.size() > UINT32_MAX)
         throw Error("invalid array length");
     State::Arguments input(state, items);
-    return state->create(state, [&](Machine &vm) { return vm.array(input.values); });
+    return state->create(state, [&](Machine &vm) { return vm.array(input.view()); });
 }
 Context::ValueHandle Context::makeObject() {
     return state->create(state, [](Machine &vm) { return obj(vm.plain(vm.objectProto)); });
@@ -1552,8 +1627,9 @@ void Context::setHostObjectReferences(const HostObjectType &type, const ValueHan
     State::Operation operation(*state, state->callbackDepth != 0);
     auto &slots = checkedHostSlots(root->stored.value, id);
     State::Arguments held(state, references);
-    state->session.agent.heap.chargeStorage(held.values.capacity() * sizeof(Value));
-    slots.references = std::move(held.values);
+    auto values = held.takeValues();
+    state->session.agent.heap.chargeStorage(values.capacity() * sizeof(Value));
+    slots.references = std::move(values);
 }
 Context::ValueHandle Context::hostObjectReference(const HostObjectType &type, const ValueHandle &object,
                                                 std::size_t index) const {
@@ -1654,7 +1730,7 @@ Context::ValueHandle Context::makeTypedArray(TypedArrayKind kind, std::span<cons
     return state->capture(state, {}, [&](Machine &vm) {
         vm.globalInitializers.load(IntrinsicFamily(unsigned(IntrinsicFamily::TypedI8) + type));
         auto *constructor = vm.typedConstructors[type];
-        return vm.constructWithTarget(obj(constructor), constructor, input.values);
+        return vm.constructWithTarget(obj(constructor), constructor, input.view());
     }, true);
 }
 

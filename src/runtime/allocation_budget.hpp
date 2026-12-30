@@ -59,10 +59,10 @@ class AllocationBudget {
             remaining = std::max<size_t>(512, live / 18);
             // A large surviving string graph is costly to trace for every
             // handful of temporary ropes. Back off only if it persists across
-            // collections. Keep the extra allowance below 64 KiB in budget
+            // collections. Cap the extra budget at 128 KiB in accounting
             // units and 1/64 of the account's remaining space.
             if (lastStrings >= 1024 && liveStrings >= lastStrings - lastStrings / 4) {
-                const size_t extra = std::min<size_t>(1024, live / 5);
+                const size_t extra = std::min<size_t>(2048, live / 5);
                 remaining += owner ? std::min(extra, owner->headroom() / 4096) : extra;
             }
         } else if (live >= 8192) {

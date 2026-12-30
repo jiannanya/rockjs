@@ -193,6 +193,50 @@ int main() {
         function sort() {const out=items.toSorted((a,b)=>a-b);return out[42]+out[9999]}
     )",
            "sort()", 10041);
+    script("computed_writes", R"(
+        const rows=Array.from({length:5000},(_,i)=>({id:i,amount:0,unit:2}));
+        const keys=["id","amount","unit"];
+        function adjust() {
+            let sum=0;
+            for (const row of rows) {
+                row[keys[1]]=row[keys[0]]+row[keys[2]];
+                sum+=row[keys[1]];
+            }
+            return sum;
+        }
+    )",
+           "adjust()", 12507500);
+    script("labels", R"(
+        let tags;
+        function refresh() {
+            tags=[];
+            for(let i=0;i<1024;++i) tags.push("item-"+i+"px");
+            return tags[0].length+tags[1023].length;
+        }
+    )",
+           "refresh()", 19);
+    script("array_pop", R"(
+        let items;
+        function drain() {
+            items=new Array(32768).fill(3);
+            while(items.length>8) items.pop();
+            return items.length+items[7];
+        }
+    )",
+           "drain()", 11);
+    script("json_escaped", R"(
+        const rows=Array.from({length:1000},(_,i)=>({
+            id:i,text:"çafé \n\t\"user\" \u0000", suffix:"中文 🙂",skip:i%2?undefined:true}));
+        const expected=JSON.stringify(rows);
+        function encode(){return JSON.stringify(rows)===expected?rows.length:0}
+    )",
+           "encode()", 1000);
+    script("json_numbers", R"(
+        const numbers=Array.from({length:10000},(_,i)=>i);
+        let encoded;
+        function encode(){encoded=JSON.stringify(numbers);return encoded.length}
+    )",
+           "encode()", 48891);
     script("typed_copy", R"(
         const numbers=new Uint32Array(65536), view=new Float64Array(numbers.length);
         numbers[65535]=1234;
@@ -234,6 +278,28 @@ int main() {
                 return sum;
             },
             1999000);
+    }
+    {
+        Context host(std::cout, options);
+        auto add = host.evaluateScript("(a,b)=>a+b");
+        measure(
+            host, "host_call",
+            [&] {
+                size_t total = 0;
+                for (int i = 0; i < 3000; ++i) {
+                    const Context::ValueHandle args[] = {host.makeNumber(i), host.makeNumber(2)};
+                    total += static_cast<size_t>(host.call(add, args).asNumber());
+                }
+                return total;
+            },
+            4504500);
+        auto native = host.makeFunction(u"add", 2, [&](const auto &, auto args) {
+            return host.makeNumber(args[0].asNumber() + args[1].asNumber());
+        });
+        host.setProperty(host.globalObject(), u"add", native);
+        host.run("function work(){let total=0;for(let i=0;i<3000;i++)total+=add(i,2);return total}");
+        measure(
+            host, "native_callback", [&] { return host.evaluateScript("work()").asNumber(); }, 4504500);
     }
     script("number_strings", R"(
         function convert() {

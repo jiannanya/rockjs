@@ -24,8 +24,15 @@ template<class T, bool markInPage = false> class CellArena {
         static constexpr size_t blockBytes = 16 * 1024;
         static constexpr size_t headerSpace = 64;
         static constexpr bool packBlock = sizeof(T) >= 64 && sizeof(T) <= 256;
-        static constexpr size_t maxSlots = markInPage ? (compactPageAlignment - 176) / sizeof(T)
-            : packBlock ? (blockBytes - headerSpace) / sizeof(T) : 128;
+        // Two bitmaps plus the resource, storage and counters. Size the
+        // bitmap allowance for this cell type rather than the smallest one.
+        static constexpr size_t bitmapWords = (compactPageAlignment / sizeof(T) + 63) / 64;
+        static constexpr size_t compactHeader =
+            2 * sizeof(void *) + 8 + 2 * bitmapWords * sizeof(uint64_t);
+        static constexpr size_t maxSlots = markInPage
+                                               ? (compactPageAlignment - compactHeader) / sizeof(T)
+                                           : packBlock ? (blockBytes - headerSpace) / sizeof(T)
+                                                       : 128;
         static constexpr size_t maxGroups = (maxSlots + 63) / 64;
         static constexpr size_t allocationAlignment = markInPage ? compactPageAlignment : usualAlignment;
 

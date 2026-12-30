@@ -49,6 +49,24 @@ Value Machine::iterateArray(Native n, Value receiver, std::span<const Value> arg
         const double wanted = callback.asNumber();
         const auto values = object->elements.view();
         const auto end = std::min<uint64_t>(values.size(), len);
+        // Ordinary nonzero numbers have a unique representation. Skip
+        // blocks only if every element is plain and none can match. The
+        // scalar loop handles signed zero, retained floats and holes.
+        if (wanted != 0 && uint64_t(i) < end) {
+            const Value needle = Value::constant(wanted);
+            constexpr int block = 8;
+            while (reverse ? i >= block - 1 : uint64_t(i) + block <= end) {
+                if ((i & 4095) < block)
+                    checkAgentStop();
+                const auto *data = values.data() + (reverse ? i - block + 1 : i);
+                bool skip = true;
+                for (int j = 0; j < block; ++j)
+                    skip &= data[j].plainNumber() && !Value::sameRepresentation(data[j], needle);
+                if (!skip)
+                    break;
+                i += reverse ? -block : block;
+            }
+        }
         for (; uint64_t(i) < end; i += reverse ? -1 : 1) {
             if ((i & 4095) == 0)
                 checkAgentStop();

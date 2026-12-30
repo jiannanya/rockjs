@@ -153,6 +153,7 @@ void Machine::traceRoots(Marker &m) {
     for (size_t i = frames.size(); i < frameStorage.size(); ++i)
         frameStorage[i].stack.clear();
     namedCache.clear();
+    computedFields.clear();
     instanceChecks.clear();
     parsedStrings.clear();
     lastFormattedDate.string = nullptr;
@@ -538,6 +539,17 @@ Value Machine::callOne(Value f, Value self, std::span<const Value> args, bool co
             if (nativeIndex == int(Native::Push))
                 if (auto value = appendDenseArray(self, args))
                     return *value;
+            if (nativeIndex == int(Native::Pop) && self.is(Tag::Object)) {
+                auto *array = self.object();
+                if (array->flavor == Flavor::Array && array->length &&
+                    array->length == array->elements.size() && !array->elements.back().is(Tag::Empty) &&
+                    !array->properties().fields.contains("length")) {
+                    auto value = array->elements.back();
+                    array->elements.pop_back(heap.allocationBudget());
+                    --array->length;
+                    return value;
+                }
+            }
             if (nativeIndex == int(Native::DateNow))
                 return Value::constant(currentTimeMilliseconds());
             if (nativeIndex == int(Native::CharCode) && self.is(Tag::String)) {

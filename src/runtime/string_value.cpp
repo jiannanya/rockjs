@@ -1,7 +1,6 @@
 #include "vm/machine.hpp"
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <type_traits>
 
@@ -400,10 +399,19 @@ Value Machine::concatenate(Value a, Value b) {
         return Value::stringReference(cached.result);
     Value result;
     if (left->length + right->length <= 96) {
-        char16_t joined[96];
-        left->copyRange(0, left->length, joined);
-        right->copyRange(0, right->length, joined + left->length);
-        result = shortString({joined, left->length + right->length});
+        const auto lhs = left->latin1View();
+        const auto rhs = right->latin1View();
+        if (lhs && rhs) {
+            char joined[96];
+            auto *next = std::copy(lhs->begin(), lhs->end(), joined);
+            std::copy(rhs->begin(), rhs->end(), next);
+            result = shortLatinString({joined, left->length + right->length});
+        } else {
+            char16_t joined[96];
+            left->copyRange(0, left->length, joined);
+            right->copyRange(0, right->length, joined + left->length);
+            result = shortString({joined, left->length + right->length});
+        }
     } else if (left == right)
         result = Value::stringReference(heap.makeRepeatedString(left, 2));
     else
@@ -415,16 +423,23 @@ Value Machine::concatenate(Value a, Value b) {
 Value Machine::concatenateNumber(Value text, double number, bool suffix) {
     auto *string = text.stringCell();
     constexpr size_t textCapacity = 48;
-    if (string->length <= textCapacity && number >= -9007199254740991. && number <= 9007199254740991. &&
-        (number < 0 || number >= 1024) && std::trunc(number) == number) {
-        // Copy directly into the result so the decimal spelling needs no heap cell.
-        char decimal[24];
-        auto *end = std::to_chars(decimal, decimal + sizeof decimal, int64_t(number)).ptr;
-        const auto digits = size_t(end - decimal), units = size_t(string->length);
-        char16_t joined[textCapacity + sizeof decimal];
-        string->copyRange(0, units, suffix ? joined : joined + digits);
-        std::copy(decimal, end, suffix ? joined + units : joined);
-        return shortString({joined, units + digits});
+    if (string->length && string->length <= textCapacity) {
+        // Formatting into the final short result avoids pinning a heap
+        // string for every small integer in a list of labels.
+        NumberTextBuffer decimal;
+        const auto digits = numberText(number, decimal);
+        const auto units = size_t(string->length);
+        const auto length = units + digits.size();
+        if (auto bytes = string->latin1View()) {
+            char joined[textCapacity + std::tuple_size_v<NumberTextBuffer>];
+            std::copy(bytes->begin(), bytes->end(), joined + (suffix ? 0 : digits.size()));
+            std::copy(digits.begin(), digits.end(), joined + (suffix ? units : 0));
+            return shortLatinString({joined, length});
+        }
+        char16_t joined[textCapacity + std::tuple_size_v<NumberTextBuffer>];
+        string->copyRange(0, units, joined + (suffix ? 0 : digits.size()));
+        std::copy(digits.begin(), digits.end(), joined + (suffix ? units : 0));
+        return shortString({joined, length});
     }
     auto converted = stringValue(Value::number(number, heap));
     return suffix ? concatenate(text, converted) : concatenate(converted, text);

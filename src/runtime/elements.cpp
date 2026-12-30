@@ -90,7 +90,7 @@ void DenseElements::resize(AllocationBudget &allocations, size_t n, Value fill) 
     }
     // A list may stay reachable long after a bulk truncation. Return
     // large unused buffers without reallocating for ordinary size changes.
-    if (n < length && capacity >= 4096 && n <= capacity / 8) {
+    if (n < length && oversized(n)) {
         if (n <= inlineCapacity) {
             std::array<Value, inlineCapacity> kept{};
             std::copy_n(data(), n, kept.data());
