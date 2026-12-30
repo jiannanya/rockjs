@@ -238,6 +238,31 @@ class Builder {
         plan.fill = NumericLoop::Fill::IndexExpression;
         return true;
     }
+    // Leave non-cyclic gathers to the indexed loop compiler. For a short
+    // cycle we can validate the selected data once and replay the additions.
+    bool gatherSum(const Node &expression, std::string_view index) {
+        if (expression.kind != K::Member || expression.optional ||
+            expression.children[0]->kind != K::Name)
+            return false;
+        const auto &keys = *expression.children[1];
+        if (keys.kind != K::Member || keys.optional || keys.children[0]->kind != K::Name)
+            return false;
+        const auto &cursor = *keys.children[1];
+        if (cursor.kind != K::Binary || cursor.text != "%" || cursor.children[0]->kind != K::Name ||
+            cursor.children[0]->text != index)
+            return false;
+        const auto &period = *cursor.children[1];
+        if (period.kind != K::Number ||
+            !(period.number() >= 1 && period.number() <= NumericLoop::maxRegisters) ||
+            period.number() != std::trunc(period.number()))
+            return false;
+        plan.indexFill.period = uint32_t(period.number());
+        const int input = place(*keys.children[0]);
+        if (input < 0)
+            return false;
+        plan.fieldOperands.push_back(input);
+        return true;
+    }
     // A counted loop with one ordered array operation can run directly over dense storage.
     bool stream(const Node &body, std::string_view index) {
         const Node *stmt = &body;
@@ -278,6 +303,9 @@ class Builder {
                 if (indexed(r)) {
                     op = Stream::Sum;
                     base = r.children[0].get();
+                } else if (gatherSum(r, index)) {
+                    op = Stream::GatherSum;
+                    base = r.children[0].get();
                 } else if (method(r, "pop", 0)) {
                     op = Stream::PopSum;
                     base = r.children[0]->children[0].get();
@@ -287,7 +315,7 @@ class Builder {
         }
         if (!base || !value)
             return false;
-        bool sum = op == Stream::Sum || op == Stream::PopSum;
+        bool sum = op == Stream::Sum || op == Stream::PopSum || op == Stream::GatherSum;
         int v = plan.index, b = place(*base);
         if (value->kind == K::Number || value->kind == K::Name)
             v = place(*value, sum);

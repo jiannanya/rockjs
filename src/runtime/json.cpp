@@ -206,7 +206,28 @@ class PlainJsonWriter {
         }
         layout = shape;
     }
+    // The fast writer neither calls script nor collects. Cache the quoted
+    // spelling by identity for this traversal. Code unit offsets survive
+    // reallocations and a switch from Latin-1 to UTF-16.
+    struct Quoted {
+        const String *cell;
+        size_t offset, length;
+    };
+    std::array<Quoted, 8> quoted{};
     bool write(Value value, size_t depth) {
+        if (value.is(Tag::String) && value.stringCell()->length >= 12) {
+            const auto *cell = value.stringCell();
+            const auto bits = reinterpret_cast<uintptr_t>(cell);
+            auto &entry = quoted[((bits >> 4) ^ (bits >> 10)) % quoted.size()];
+            if (entry.cell == cell) {
+                output.appendPrevious(entry.offset, entry.length);
+            } else {
+                const auto start = output.size();
+                appendPrimitive(output, value);
+                entry = {cell, start, output.size() - start};
+            }
+            return true;
+        }
         return appendPrimitive(output, value) || (value.is(Tag::Object) && writeObject(value, depth));
     }
     bool writeObject(Value value, size_t depth) {

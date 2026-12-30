@@ -122,6 +122,53 @@ void sortFlatStrings(std::span<Value> items, View view) {
     });
 }
 
+// Each numeric slot can hold a 32-bit key and a 32-bit frequency.
+// Pack the keys into the first half of the buffer, count in the second
+// half, then expand backwards. No script, allocation or collection can
+// occur while the trivially copyable slots hold temporary bytes.
+bool sortDenseIntegers(std::span<Value> items, bool ascending) {
+    static_assert(sizeof(Value) >= 2 * sizeof(uint32_t) && std::is_trivially_copyable_v<Value>);
+    if (items.size() < 256 || items.size() > (1u << 20))
+        return false;
+    int32_t low = INT32_MAX, high = INT32_MIN;
+    for (auto item : items) {
+        const auto number = item.asNumber();
+        if (!Value::fitsInt32(number))
+            return false; // also excludes negative zero
+        low = std::min(low, int32_t(number));
+        high = std::max(high, int32_t(number));
+        if (uint32_t(high) - uint32_t(low) >= items.size())
+            return false;
+    }
+    auto bytes = std::as_writable_bytes(items);
+    auto store = [&](size_t position, uint32_t n) {
+        std::memcpy(bytes.data() + position * sizeof(n), &n, sizeof(n));
+    };
+    auto load = [&](size_t position) {
+        uint32_t n;
+        std::memcpy(&n, bytes.data() + position * sizeof(n), sizeof(n));
+        return n;
+    };
+    const size_t size = items.size();
+    const auto range = uint32_t(high - low) + 1;
+    for (size_t i = 0; i < size; ++i)
+        store(i, uint32_t(int32_t(items[i].asNumber()) - low));
+    std::memset(bytes.data() + size * sizeof(uint32_t), 0, range * sizeof(uint32_t));
+    for (size_t i = 0; i < size; ++i) {
+        const auto bucket = size + load(i);
+        store(bucket, load(bucket) + 1);
+    }
+    size_t out = 0;
+    for (uint32_t i = 0; i < range; ++i) {
+        const auto key = ascending ? i : range - i - 1;
+        for (auto count = load(size + key); count; --count)
+            store(out++, key);
+    }
+    for (size_t i = size; i-- > 0;)
+        items[i] = Value::constant(low + int32_t(load(i)));
+    return true;
+}
+
 void sortStrings(std::span<Value> items) {
     if (items.size() >= 128) {
         if (std::all_of(items.begin(), items.end(), [](Value value) { return value.stringCell()->flatWide(); })) {
@@ -172,7 +219,9 @@ void Machine::sortNumbers(std::span<Value> values, NumericComparison comparison)
         return ascending ? a.asNumber() < b.asNumber() : b.asNumber() < a.asNumber();
     };
     if (!comparison.mixedZeros) {
-        std::sort(values.begin(), values.end(), less);
+        if (!std::is_sorted(values.begin(), values.end(), less) &&
+            !sortDenseIntegers(values, comparison.ascending))
+            std::sort(values.begin(), values.end(), less);
     } else if (comparison.mixedZeros < values.size()) {
         // Preserve the only observable order among equal primitive numbers.
         constexpr size_t bitsPerWord = 64;

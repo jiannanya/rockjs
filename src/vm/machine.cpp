@@ -354,6 +354,8 @@ void Machine::collect() {
         m.mark(value);
     for (auto *target : keptObjects)
         m.mark(target);
+    if (agent.hostRootCache)
+        agent.hostRootCache->discardIdleRoots();
     for (auto *root = agent.hostValues; root; root = root->next)
         m.mark(root->value);
     m.drain();

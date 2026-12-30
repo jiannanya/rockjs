@@ -6,6 +6,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #include <type_traits>
 #include <variant>
@@ -157,7 +158,9 @@ template <bool extended = false, class Char = char16_t> class Reader {
     };
     static constexpr size_t transitionCount = 8;
     std::array<Transition, transitionCount> transitions{};
-    std::array<String *, 16> strings{};
+    std::array<String *, 32> strings{};
+    View lastEscaped;
+    String *lastDecoded = nullptr;
     std::u16string decoded;
     char16_t peek() {
         return i < s.size() ? unit(s[i]) : 0;
@@ -266,6 +269,18 @@ template <bool extended = false, class Char = char16_t> class Reader {
         // Leave unescaped names and values in the input. Materialize a
         // buffer only when backslash processing changes the spelling.
         const auto start = i;
+        // Check whole runs without a branch per code unit. Stop before a
+        // special character, then let the scalar loop handle the boundary.
+        while (s.size() - i >= 8) {
+            bool special = false;
+            for (size_t j = 0; j < 8; ++j) {
+                const auto c = unit(s[i + j]);
+                special |= c < 32 || c == '\\' || c == delimiter;
+            }
+            if (special)
+                break;
+            i += 8;
+        }
         while (i < s.size() && unit(s[i]) >= 32 && s[i] != '\\') {
             if (unit(s[i++]) == delimiter)
                 return emit(s.substr(start, i - start - 1));
@@ -561,13 +576,19 @@ template <bool extended = false, class Char = char16_t> class Reader {
         }
     }
     template <class Unit> Value leafString(std::basic_string_view<Unit> text) {
-        if (text.size() < 2 || text.size() > 64)
+        if (text.size() < 2 || text.size() > 128)
             return vm.copyString(text);
-        // Cache repeated labels only within this parse and copy the input
-        // directly into the heap cell. No source views escape the reader.
-        const auto index =
-            (size_t(text.front()) * 31 + size_t(text.back()) + text.size()) % strings.size();
-        auto &slot = strings[index];
+        // Sample the interior and suffix too. Common prefixes, separators
+        // and unit suffixes otherwise evict all but one label in a column.
+        uint32_t hash = text.size() + unit(text.front()) * 31 + unit(text[text.size() / 2]);
+        if (text.size() >= 4) {
+            uint32_t suffix;
+            std::memcpy(&suffix, text.data() + text.size() - 4, sizeof(suffix));
+            hash += (suffix * UINT32_C(2654435761)) >> 24;
+        } else {
+            hash += unit(text.back());
+        }
+        auto &slot = strings[hash % strings.size()];
         if (slot && slot->equals(text))
             return Value::stringReference(slot);
         auto result = vm.copyString(text);
@@ -575,14 +596,27 @@ template <bool extended = false, class Char = char16_t> class Reader {
         return result;
     }
     Value readLeaf() {
-        if (isQuoted())
-            return quoted([&](auto text) { return leafString(text); });
-        for (auto [spelling, v] : {std::pair<std::u16string_view, Value>{u"true", Value::boolean(true)},
-                                  {u"false", Value::boolean(false)},
-                                  {u"null", Value::null()}}) {
-            if (literal(spelling))
-                return v;
+        if (isQuoted()) {
+            // Match the complete spelling including both delimiters. Only
+            // the input view, never the reusable decoding buffer, is stable.
+            if (lastDecoded && s.substr(i).starts_with(lastEscaped)) {
+                i += lastEscaped.size();
+                return Value::stringReference(lastDecoded);
+            }
+            const size_t start = i;
+            auto value = quoted([&](auto text) { return leafString(text); });
+            if (i - start > size_t(value.stringCell()->length) + 2) {
+                lastEscaped = s.substr(start, i - start);
+                lastDecoded = value.stringCell();
+            }
+            return value;
         }
+        if (peek() == 't' && literal(u"true"))
+            return Value::boolean(true);
+        if (peek() == 'f' && literal(u"false"))
+            return Value::boolean(false);
+        if (peek() == 'n' && literal(u"null"))
+            return Value::null();
         size_t first = i;
         bool negative = take('-');
         if constexpr (extended) {
@@ -599,20 +633,24 @@ template <bool extended = false, class Char = char16_t> class Reader {
                     return readRadix(radix, negative);
             }
         }
-        size_t digitsBegin = i;
+        const size_t digitsBegin = i;
+        uint64_t magnitude = 0;
         if (take('0')) {
             if (compatibility && peek() >= '0' && peek() <= '9')
                 failAt(digitsBegin, "Unexpected number");
-        } else if (!digits() && (!extended || peek() != '.' ||
-                                 (i == first && (i + 1 == s.size() || s[i + 1] < '0' || s[i + 1] > '9')))) {
+        } else if (peek() >= '1' && peek() <= '9') {
+            // Accumulate while scanning. Only use this unsigned result
+            // for short integers. Longer spellings are parsed below.
+            do {
+                magnitude = magnitude * 10 + unsigned(s[i++] - '0');
+            } while (peek() >= '0' && peek() <= '9');
+        } else if (!extended || peek() != '.' ||
+                   (i == first && (i + 1 == s.size() || s[i + 1] < '0' || s[i + 1] > '9'))) {
             if (i != first)
                 badDigit();
             fail(Expected::Value);
         }
         if (peek() != '.' && peek() != 'e' && peek() != 'E' && i - digitsBegin <= 15) {
-            uint64_t magnitude = 0;
-            for (auto c : s.substr(digitsBegin, i - digitsBegin))
-                magnitude = magnitude * 10 + unsigned(c - u'0');
             return Value::constant(negative ? -double(magnitude) : double(magnitude));
         }
         if (take('.') && !digits())

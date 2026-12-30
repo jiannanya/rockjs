@@ -45,6 +45,9 @@ class StringBuilder {
             // Continue with incremental growth when the estimated capacity is unavailable.
         }
     }
+    void appendPrevious(size_t offset, size_t length) {
+        std::visit([&](auto &buffer) { buffer.append(buffer, offset, length); }, text);
+    }
     StringBuilder &operator+=(char16_t unit) {
         if (auto *wide = std::get_if<std::u16string>(&text))
             wide->push_back(unit);

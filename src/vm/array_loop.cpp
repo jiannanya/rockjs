@@ -177,7 +177,8 @@ bool Machine::runStream(const NumericLoop &plan, Env *env, double first, double 
     if (plan.stride > 1 && o->flavor != Flavor::Typed)
         return false;
     auto &v = plan.operands[plan.value];
-    bool sum = plan.stream == Stream::Sum || plan.stream == Stream::PopSum;
+    bool sum =
+        plan.stream == Stream::Sum || plan.stream == Stream::PopSum || plan.stream == Stream::GatherSum;
     auto literal = Value::number(v.number, heap);
     auto *value = v.source == NumericLoop::Source::Constant ? &literal : loopBinding(env, v.local, sum);
     if (!value || value->is(Tag::Empty))
@@ -187,6 +188,41 @@ bool Machine::runStream(const NumericLoop &plan, Env *env, double first, double 
         if (!value->is(Tag::Number))
             return false;
         double result = value->asNumber();
+        if (plan.stream == Stream::GatherSum) {
+            if (plan.fieldOperands.size() != 1 || o == global || o->indexedFields ||
+                o->primitiveWrapper || (o->flavor != Flavor::Array && o->flavor != Flavor::Plain))
+                return false;
+            const auto *input = loopBinding(env, plan.operands[plan.fieldOperands.front()].local);
+            if (!input || !input->is(Tag::Object) || input->object()->flavor != Flavor::Array ||
+                input->object()->indexedFields)
+                return false;
+            const auto keys = input->object()->elements.view();
+            const uint32_t period = plan.indexFill.period;
+            if (!period || period > NumericLoop::maxRegisters || period > keys.size())
+                return false;
+            // Only read own data slots. The accumulator stays local until
+            // the entire projection succeeds. Keep JS addition order even
+            // for recurring keys, so rounding and signed zeros are preserved.
+            std::array<double, NumericLoop::maxRegisters> cycle;
+            auto cursor = begin % period;
+            for (uint32_t i = 0; i < std::min(period, count); ++i) {
+                const auto item = indexedData(*base, keys[cursor]);
+                if (!item.is(Tag::Number))
+                    return false;
+                cycle[i] = item.asNumber();
+                result += cycle[i];
+                if (++cursor == period)
+                    cursor = 0;
+            }
+            cursor = 0;
+            for (uint32_t i = period; i < count; ++i) {
+                result += cycle[cursor];
+                if (++cursor == period)
+                    cursor = 0;
+            }
+            *value = Value::number(result, heap);
+            return true;
+        }
         if (o->flavor == Flavor::Proxy && plan.stream == Stream::Sum) {
             o = numericProxyTarget(o, false);
             if (!o || o->flavor != Flavor::Array || o->indexedFields)

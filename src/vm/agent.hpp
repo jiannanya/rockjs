@@ -37,6 +37,15 @@ struct HostValueRoot {
     HostValueRoot *previous = nullptr, *next = nullptr;
 };
 
+// The embedding API may reuse released handle storage between collections.
+// Discard any such roots before tracing, including collections in other realms.
+struct HostRootCache {
+    virtual void discardIdleRoots() noexcept = 0;
+
+  protected:
+    ~HostRootCache() = default;
+};
+
 // All realms on one execution thread share values and the job queue.
 struct Agent {
     Heap heap;
@@ -80,6 +89,7 @@ struct Agent {
     TestAgents *testAgents = nullptr;
     TestAgentWorker *testWorker = nullptr;
     HostValueRoot *hostValues = nullptr;
+    HostRootCache *hostRootCache = nullptr;
     Agent();
     ~Agent();
     void setStackLimit(std::size_t bytes);

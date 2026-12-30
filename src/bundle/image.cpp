@@ -61,9 +61,9 @@ namespace {
 // The rockjs prefix, program image tag and format version precede the feature flags.
 constexpr std::array<uint8_t, 8> signature{'r', 'o', 'c', 'k', 'j', 's', 'P', 1};
 constexpr uint8_t bigEndianFlag = 1, quickJSFlag = 2, indexedConverterFlag = 4, viewBatchFlag = 8,
-                  viewReadFlag = 16, orderedLoopFlag = 32, bindingWriteFlag = 64;
+                  viewReadFlag = 16, orderedLoopFlag = 32, bindingWriteFlag = 64, gatherSumFlag = 128;
 constexpr uint8_t supportedFlags = bigEndianFlag | quickJSFlag | indexedConverterFlag | viewBatchFlag |
-                                   viewReadFlag | orderedLoopFlag | bindingWriteFlag;
+                                   viewReadFlag | orderedLoopFlag | bindingWriteFlag | gatherSumFlag;
 using Entries = std::vector<std::pair<bool, int>>;
 
 // Detect incomplete copies and accidental damage to generated C arrays.
@@ -200,10 +200,16 @@ std::vector<uint8_t> compile(std::span<const Source> files, Options options) {
                        (ins.op == Op::UpdateBinding && ins.b);
             });
         });
-    bytes.push_back((options.bigEndian ? bigEndianFlag : 0) | (options.quickJSCompatibility ? quickJSFlag : 0) |
+    // Older interpreters treat an unknown stream as a store. Reject only
+    // images that actually contain a cyclic gather on those runtimes.
+    const bool gatherSums = std::ranges::any_of(program.numericLoops, [](const auto &plan) {
+        return plan.stream == NumericLoop::Stream::GatherSum;
+    });
+    bytes.push_back((options.bigEndian ? bigEndianFlag : 0) |
+                    (options.quickJSCompatibility ? quickJSFlag : 0) |
                     (converts ? indexedConverterFlag : 0) | (viewStores ? viewBatchFlag : 0) |
                     (viewReads ? viewReadFlag : 0) | (orderedLoops ? orderedLoopFlag : 0) |
-                    (bindingWrites ? bindingWriteFlag : 0));
+                    (bindingWrites ? bindingWriteFlag : 0) | (gatherSums ? gatherSumFlag : 0));
     Archive writer(bytes, options.bigEndian);
     transfer(writer, options, entries, program, graph);
     auto hash = checksum(bytes);

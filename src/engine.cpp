@@ -7,8 +7,8 @@
 #include "runtime/calendar.hpp"
 #include "runtime/host_callable.hpp"
 #include "runtime/host_object.hpp"
-#include "runtime/value_archive.hpp"
 #include "runtime/object_payload.hpp"
+#include "runtime/value_archive.hpp"
 #include "vm/agent.hpp"
 #include "vm/machine.hpp"
 #include "vm/modules.hpp"
@@ -212,7 +212,7 @@ struct ScriptSession {
 };
 } // namespace
 
-struct Context::State : std::enable_shared_from_this<State>, PromiseRejectionObserver {
+struct Context::State : std::enable_shared_from_this<State>, PromiseRejectionObserver, HostRootCache {
     MemoryAccount::StartupStorage startup;
     MemoryAccount account;
     ScriptSession session;
@@ -223,6 +223,13 @@ struct Context::State : std::enable_shared_from_this<State>, PromiseRejectionObs
     std::unique_ptr<std::unordered_set<uint32_t>> hostTypesWithNullPrototype;
     std::array<std::shared_ptr<ValueHandle::Root>, 4> primitiveRoots;
     std::array<std::shared_ptr<ValueHandle::Root>, 3> numberRoots;
+    // A typical record walk holds the array, the row and one field.
+    std::array<std::shared_ptr<ValueHandle::Root>, 3> tracedRoots;
+    void discardIdleRoots() noexcept override {
+        for (auto &slot : tracedRoots)
+            if (slot.use_count() == 1)
+                slot.reset();
+    }
     // A single small record layout is enough for row-by-row host loops.
     // Cache only immutable name handles, never the object or its fields.
     const Shape *lastKeyShape = nullptr;
@@ -290,6 +297,7 @@ struct Context::State : std::enable_shared_from_this<State>, PromiseRejectionObs
               return ScriptSession(output, arguments, options);
           }()), module(options.module), linkOnly(options.linkOnly), reportMemory(options.dumpMemory),
           drainJobs(options.drainJobs) {
+        session.agent.hostRootCache = this;
         if (!options.preload.empty()) {
             AccountScope scope(&account);
             session.machine->includeScript(options.preload, "<preload>", session.forceStrict);
@@ -325,10 +333,10 @@ struct Context::State : std::enable_shared_from_this<State>, PromiseRejectionObs
     ValueHandle importModule(const std::shared_ptr<State> &, Machine &, std::string_view referrer,
                              std::string_view specifier);
     static std::string exceptionMessage(Machine &, const Signal &, std::string_view filename);
-    // Only borrow a handle when reading own data cannot run JavaScript
+    // Only borrow handles when accessing own data cannot run JavaScript
     // and the host boundary has no work. All other cases keep the rooted
     // inputs and the complete script turn in withScriptEffects.
-    bool canReadData() const {
+    bool canAccessData() const {
         const auto &vm = *session.machine;
         if (evaluating || reportMemory || vm.heap.due() ||
             (vm.standardLibrary && !vm.installedHostGlobals) || !vm.keptObjects.empty())
@@ -339,6 +347,40 @@ struct Context::State : std::enable_shared_from_this<State>, PromiseRejectionObs
             return false;
         return !drainJobs || (vm.promiseJobs.empty() && vm.pendingRejections.empty() &&
                               vm.atomicWaiters.empty() && !vm.agent.hostTimers && !vm.agent.hostIo);
+    }
+    // Called only with a quiescent VM and validated handles. A write must
+    // neither allocate backing storage nor change a descriptor. In particular,
+    // leave shared literals, holes and inherited setters to the normal turn.
+    bool overwriteData(Value receiver, Value input, Value key, std::u16string_view name = {}) {
+        if (!receiver.is(Tag::Object))
+            return false;
+        auto *object = receiver.object();
+        auto &vm = *session.machine;
+        if (object == vm.global || object->elements.borrowed())
+            return false;
+        if (object->flavor == Flavor::Plain && !object->primitiveWrapper && object->shape()) {
+            auto *shape = object->shape();
+            int slot;
+            if (key.is(Tag::String))
+                slot = vm.computedOffset(shape, key.stringCell());
+            else if (key.is(Tag::Empty) && name.size() <= 128)
+                slot = shape->find(utf8(name));
+            else
+                return false;
+            if (slot < 0 || !shape->writable(slot))
+                return false;
+            object->elements.edit(vm.heap.allocationBudget())[slot] = input;
+            return true;
+        }
+        if (object->flavor == Flavor::Array && !object->indexedFields && key.plainNumber()) {
+            const double index = key.asNumber();
+            if (index >= 0 && index < object->elements.size() && index == std::trunc(index) &&
+                !object->elements[uint32_t(index)].is(Tag::Empty)) {
+                object->elements.edit(vm.heap.allocationBudget())[uint32_t(index)] = input;
+                return true;
+            }
+        }
+        return false;
     }
     static const std::shared_ptr<ValueHandle::Root> &checkedRoot(const ValueHandle &,
                                                                  const std::shared_ptr<State> &);
@@ -426,14 +468,12 @@ Context::ValueHandle Context::State::retain(const std::shared_ptr<State> &owner,
             root = std::make_shared<ValueHandle::Root>(owner, value);
         return ValueHandle(root);
     }
-    // Host loops often consume a number before requesting the next.
-    // Reuse only an unobserved, non-traced root. Encoded NaNs that own
-    // a heap word still need an independent link in the root list.
-    if (tag == Tag::Number && !value.needsTracing()) {
-        // Two operands and their result can coexist in a native call.
-        // Keep the last slot available for streaming even when earlier
-        // handles are held for the lifetime of the context.
-        auto &slots = owner->numberRoots;
+    // Reuse a root only when the cache is its sole owner. Never change
+    // its membership in the agent's traced list in place. Live handles,
+    // including a reentrant call's pinned inputs, keep their own roots.
+    const bool traced = value.needsTracing();
+    if (tag == Tag::Number || traced) {
+        auto &slots = traced ? owner->tracedRoots : owner->numberRoots;
         auto slot = slots.begin();
         while (slot != slots.end() - 1 && slot->use_count() > 1)
             ++slot;
@@ -462,16 +502,24 @@ Context::State::Arguments::Arguments(const std::shared_ptr<State> &owner,
     : count(arguments.size()) {
     if (count <= inlineCount) {
         for (size_t i = 0; i < count; ++i) {
-            pins[i] = arguments[i].requireOwner(owner);
-            local[i] = pins[i]->stored.value;
+            const auto &root = checkedRoot(arguments[i], owner);
+            local[i] = root->stored.value;
+            // Immediate values are complete snapshots. Only heap-backed
+            // arguments need a root if a callback releases the originals.
+            if (local[i].needsTracing())
+                pins[i] = root;
         }
         return;
     }
-    roots.reserve(arguments.size());
     values.reserve(arguments.size());
     for (const auto &argument : arguments) {
-        roots.push_back(argument.requireOwner(owner));
-        values.push_back(roots.back()->stored.value);
+        const auto &root = checkedRoot(argument, owner);
+        values.push_back(root->stored.value);
+        if (root->traced()) {
+            if (roots.empty())
+                roots.reserve(arguments.size());
+            roots.push_back(root);
+        }
     }
 }
 Value Context::State::NativeBridge::invoke(Machine &vm, Value receiver, std::span<const Value> arguments) {
@@ -995,7 +1043,7 @@ std::string Context::moduleName(const CompiledCode &module) const {
     return State::moduleMachine(state, module).program.modules[module.entry].file;
 }
 Context::ValueHandle Context::getProperty(const ValueHandle &base, std::u16string_view name) {
-    if (state && state->canReadData()) {
+    if (state && state->canAccessData()) {
         const auto receiver = State::checkedRoot(base, state)->stored.value;
         if (receiver.is(Tag::String) && name == u"length")
             return State::retain(state, Value::constant(receiver.stringCell()->length));
@@ -1015,6 +1063,10 @@ Context::ValueHandle Context::getProperty(const ValueHandle &base, std::u16strin
     }, true);
 }
 void Context::setProperty(const ValueHandle &base, std::u16string_view name, const ValueHandle &value) {
+    if (state && state->canAccessData() &&
+        state->overwriteData(State::checkedRoot(base, state)->stored.value,
+                             State::checkedRoot(value, state)->stored.value, Value::empty(), name))
+        return;
     auto receiver = base.requireOwner(state);
     auto input = value.requireOwner(state);
     auto owner = state;
@@ -1023,7 +1075,7 @@ void Context::setProperty(const ValueHandle &base, std::u16string_view name, con
     }, true);
 }
 Context::ValueHandle Context::getPropertyByKey(const ValueHandle &base, const ValueHandle &key) {
-    if (state && state->canReadData()) {
+    if (state && state->canAccessData()) {
         auto receiver = State::checkedRoot(base, state)->stored.value;
         auto property = State::checkedRoot(key, state)->stored.value;
         auto field = state->session.machine->indexedData(receiver, property);
@@ -1037,6 +1089,11 @@ Context::ValueHandle Context::getPropertyByKey(const ValueHandle &base, const Va
     }, true);
 }
 void Context::setPropertyByKey(const ValueHandle &base, const ValueHandle &key, const ValueHandle &value) {
+    if (state && state->canAccessData() &&
+        state->overwriteData(State::checkedRoot(base, state)->stored.value,
+                             State::checkedRoot(value, state)->stored.value,
+                             State::checkedRoot(key, state)->stored.value))
+        return;
     auto receiver = base.requireOwner(state);
     auto property = key.requireOwner(state);
     auto input = value.requireOwner(state);
@@ -1046,7 +1103,7 @@ void Context::setPropertyByKey(const ValueHandle &base, const ValueHandle &key, 
     }, true);
 }
 Context::ValueHandle Context::getPropertyAtIndex(const ValueHandle &base, std::int64_t index) {
-    if (index >= 0 && index < UINT32_MAX && state && state->canReadData()) {
+    if (index >= 0 && index < UINT32_MAX && state && state->canAccessData()) {
         auto receiver = State::checkedRoot(base, state)->stored.value;
         auto field = state->session.machine->indexedData(receiver, Value::constant(double(index)));
         if (!field.is(Tag::Empty))
@@ -1060,6 +1117,11 @@ Context::ValueHandle Context::getPropertyAtIndex(const ValueHandle &base, std::i
     }, true);
 }
 void Context::setPropertyAtIndex(const ValueHandle &base, std::int64_t index, const ValueHandle &value) {
+    if (index >= 0 && index < UINT32_MAX && state && state->canAccessData() &&
+        state->overwriteData(State::checkedRoot(base, state)->stored.value,
+                             State::checkedRoot(value, state)->stored.value,
+                             Value::constant(double(index))))
+        return;
     auto receiver = base.requireOwner(state);
     auto input = value.requireOwner(state);
     auto owner = state;
@@ -1217,7 +1279,7 @@ bool Context::visitDataRecords(const ValueHandle &handle, const RecordVisitor &v
 
 std::vector<Context::ValueHandle> Context::ownPropertyKeys(const ValueHandle &handle, PropertyKeyKind kind,
                                                           bool enumerableOnly) {
-    if (state && !state->lastKeys.empty() && state->canReadData()) {
+    if (state && !state->lastKeys.empty() && state->canAccessData()) {
         const auto value = State::checkedRoot(handle, state)->stored.value;
         if (value.is(Tag::Object) && value.object()->flavor == Flavor::Plain &&
             !value.object()->primitiveWrapper && value.object()->shape() == state->lastKeyShape) {
@@ -1477,7 +1539,7 @@ Context::ValueHandle Context::toString(const ValueHandle &handle) {
     }, true);
 }
 std::string Context::toUtf8(const ValueHandle &handle, StringEncoding encoding) {
-    if (state && state->canReadData()) {
+    if (state && state->canAccessData()) {
         const auto value = State::checkedRoot(handle, state)->stored.value;
         if (value.is(Tag::String)) {
             State::Operation operation(*state);
@@ -1731,6 +1793,16 @@ Context::ValueHandle Context::makeBoolean(bool value) {
     return state->create(state, [value](Machine &) { return Value::boolean(value); });
 }
 Context::ValueHandle Context::makeNumber(double value) {
+    // A cached finite number requires neither an allocation nor an account
+    // switch. Preserve the host collection point and reentry checks.
+    if (state && !state->evaluating && !state->session.machine->heap.due() && std::isfinite(value)) {
+        for (auto &slot : state->numberRoots) {
+            if (slot.use_count() == 1) {
+                slot->stored.value = Value::constant(value);
+                return ValueHandle(slot);
+            }
+        }
+    }
     return state->create(state, [value](Machine &vm) { return Value::number(value, vm.heap); });
 }
 Context::ValueHandle Context::makeDate(double epochMilliseconds) {
@@ -1897,11 +1969,23 @@ void Context::writeArrayBuffer(const ValueHandle &buffer, std::size_t offset, st
             std::memmove(output.data() + offset, bytes.data(), bytes.size());
     });
 }
+namespace {
+bool asciiJson(std::string_view bytes) {
+    while (bytes.size() >= sizeof(uint64_t)) {
+        uint64_t word;
+        std::memcpy(&word, bytes.data(), sizeof(word));
+        if (word & UINT64_C(0x8080808080808080))
+            return false;
+        bytes.remove_prefix(sizeof(word));
+    }
+    return std::ranges::all_of(bytes, [](unsigned char c) { return c < 128; });
+}
+} // namespace
 Context::ValueHandle Context::parseJson(std::string_view input, std::string_view filename, JsonSyntax syntax) {
     return state->capture(state, filename, [&](Machine &vm) {
         if (syntax == JsonSyntax::Extended)
             return vm.parseJson(vm.text(input), {}, true);
-        if (std::ranges::all_of(input, [](unsigned char c) { return c < 128; }))
+        if (asciiJson(input))
             return vm.parseLatinJson(input);
         return vm.parseJsonText(utf16(input));
     }, true);

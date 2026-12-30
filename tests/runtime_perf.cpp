@@ -120,6 +120,28 @@ int main() {
     )";
     script("json_parse", json, "decode()", 5002);
     script("json_stringify", json, "encode()", 2500);
+    constexpr auto labels = R"(
+        const codes = Array.from({length:8}, (_,i)=>"item-00"+i+"-A");
+        const title = "ready: \"checked\"\n" + "status ".repeat(10);
+        const rows = Array.from({length:2500}, (_,i)=>({id:i,code:codes[i%8],title}));
+        const text = JSON.stringify(rows);
+        let copy, encoded;
+        function read() {
+            copy = JSON.parse(text);
+            return copy[2499].code === codes[3] && copy[0].title === title ? copy.length : 0;
+        }
+        function write() {
+            encoded = JSON.stringify(rows);
+            return encoded.length === text.length ? rows.length : 0;
+        }
+    )";
+    script("json_labels", labels, "read()", 2500);
+    script("json_quotes", labels, "write()", 2500);
+    script("json_distinct", R"(
+        const text=JSON.stringify(Array.from({length:4000},(_,i)=>"user-"+i+"-record"));
+        function decode(){const a=JSON.parse(text);return a[1234]==="user-1234-record"?a.length:0}
+    )",
+           "decode()", 4000);
     constexpr auto data = R"(
         const a=Array.from({length:10000},(_,i)=>i);
         const b=a.slice(0,5000);
@@ -144,6 +166,22 @@ int main() {
         }
     )";
     script("computed_fields", data, "lookup()", 53332);
+    script("array_gather", R"(
+        const a=Array.from({length:10000},(_,i)=>i);
+        const order=Array.from({length:10000},(_,i)=>i*773%10000);
+        function gather(){let n=0;for(let i=0;i<10000;i++) n+=a[order[i]];return n}
+    )",
+           "gather()", 49995000);
+    script("sort_wide", R"(
+        const a=Array.from({length:5000},(_,i)=>(i*773%5000)*1.25);
+        function sort(){const b=a.slice().sort((x,y)=>x-y);return b[4000]}
+    )",
+           "sort()", 5000);
+    script("sort_signed", R"(
+        const a=Array.from({length:5000},(_,i)=>i*773%500-250);
+        function sort(){const b=a.slice().sort((x,y)=>y-x);return b[0]-b[4999]}
+    )",
+           "sort()", 499);
     script("array_transform", data, "transform()", 50000000);
     script("array_concat", data, "combine()", 29999);
     script("array_search", data, "search()", 994950);
@@ -453,6 +491,26 @@ int main() {
                 return sum;
             },
             1999000);
+    }
+    {
+        Context host(std::cout, options);
+        auto record = host.evaluateScript("({id:1, count:0})");
+        auto list = host.evaluateScript("[0,1,2,3]");
+        auto count = host.makeUtf8String("count");
+        measure(
+            host, "host_update",
+            [&] {
+                for (int i = 0; i < 2000; ++i) {
+                    auto n = host.makeNumber(i);
+                    host.setProperty(record, u"id", n);
+                    host.setPropertyByKey(record, count, n);
+                    host.setPropertyAtIndex(list, i % 4, n);
+                }
+                return host.getProperty(record, u"id").asNumber() +
+                       host.getPropertyByKey(record, count).asNumber() +
+                       host.getPropertyAtIndex(list, 3).asNumber();
+            },
+            5997);
     }
     {
         Context host(std::cout, options);

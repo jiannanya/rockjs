@@ -1,5 +1,6 @@
 #include <cmath>
 #include <iostream>
+#include <memory>
 #include <rockjs/engine.hpp>
 #include <stdexcept>
 #include <string>
@@ -1039,6 +1040,182 @@ void directReads(rockjs::RunOptions options) {
           "manual job recovery");
 }
 
+void cyclicReadsAndSorting(rockjs::RunOptions options) {
+    Context ctx(std::cout, options);
+    ctx.run(R"JS(
+        function check(b,m){if(!b) throw new Error(m)}
+        function sum(target,keys,start,end,initial){
+            let total=initial;
+            for(let i=start;i<end;i++) total+=target[keys[i%3]];
+            return total;
+        }
+        const names=["cost","rate","qty"], row={cost:2,rate:3,qty:4};
+        check(sum(row,names,1,102,0)===304,"shifted cycle");
+        row.rate=-2;
+        check(sum(row,names,0,300,0)===400,"changed field");
+        check(sum([1e20,-1e20,1],[0,1,2],0,300,0)===1,"addition order");
+        check(Object.is(sum([-0],[0,0,0],0,300,-0),-0),"negative zero");
+        check(sum({cost:1,rate:2,qty:"x"},names,0,9,0)==="3x12x12x","string fallback");
+        let hits=0;
+        const withGetter={cost:1,rate:2,get qty(){return ++hits}};
+        check(sum(withGetter,names,0,30,0)===85 && hits===10,"getter fallback");
+        hits=0;
+        const proxy=new Proxy(row,{get(t,k){hits++;return t[k]}});
+        check(sum(proxy,names,0,30,0)===40 && hits===30,"proxy fallback");
+        const inherited=["cost",,"qty"];
+        Object.setPrototypeOf(inherited,{get 1(){hits++;return "rate"}});
+        check(sum(row,inherited,0,30,0)===40 && hits===40,"key hole");
+        const sparse=[1,,3];
+        Object.setPrototypeOf(sparse,{get 1(){hits++;return 2}});
+        check(sum(sparse,[0,1,2],0,30,0)===60 && hits===50,"value hole");
+        const key={toString(){hits++;return "cost"}};
+        check(sum(row,["cost","rate",key],0,30,0)===20 && hits===60,"coercion");
+        const dynamic=["cost","rate","qty"];
+        Object.defineProperty(dynamic,2,{get(){dynamic[0]="rate";return "qty"}});
+        check(sum(row,dynamic,0,30,0)===4,"live keys");
+
+        for (const length of [255,256,513,2048]) {
+            for (const base of [-2147483648,-129,2147483647-256]) {
+                const values=Array.from({length},(_,i)=>base+((i*71)%257));
+                const expected=values.slice().sort((x,y)=>x===y?0:x<y?-1:1);
+                values.sort((x,y)=>x-y);
+                for(let i=0;i<length;i++) check(values[i]===expected[i],"ascending");
+                values.sort((x,y)=>y-x);
+                for(let i=0;i<length;i++) check(values[i]===expected[length-i-1],"descending");
+            }
+        }
+        const array=Array.from({length:1024},(_,i)=>[1,-0,0,-1][i%4]);
+        array.sort((a,b)=>a-b);
+        for(let i=256;i<768;i++) check(Object.is(array[i], i%2?0:-0),"stable zeros");
+        array[0]=2147483647; array[1]=-2147483648; array[2]=0.5;
+        array.sort((a,b)=>a-b);
+        check(array[0]===-2147483648 && array[1023]===2147483647,"wide range");
+    )JS");
+}
+
+void repeatedJson(rockjs::RunOptions options) {
+    Context ctx(std::cout, options);
+    ctx.run(R"JS(
+        function check(b,m){if(!b) throw new Error(m)}
+        const label='cat\n"'+String.fromCharCode(0)+'\\'+'a'.repeat(90);
+        const wide='水🙂\ud800'+label, latin="é".repeat(64);
+        const rows=Array.from({length:500},(_,i)=>({
+            a:label,b:"item-0"+(i%10)+"-A",c:i%3?latin:wide,d:label
+        }));
+        const encoded=JSON.stringify(rows);
+        const decoded=JSON.parse(encoded);
+        check(JSON.stringify(decoded)===encoded,"quote cache after widening");
+        for (let i=0;i<rows.length;++i) {
+            const row=decoded[i];
+            check(row.a===label && row.b===rows[i].b && row.c===rows[i].c && row.d===label,"label");
+        }
+        for(let n=0;n<145;n++) {
+            const s="x".repeat(n), t=s+"\\\t", u=s+'é"水';
+            const parts=[s,t,t,s,u,u,s,t];
+            const parsed=JSON.parse(JSON.stringify(parts));
+            for(let i=0;i<parts.length;i++) check(parsed[i]===parts[i],"quote boundary");
+        }
+        const values=JSON.parse('["a\\tb","a\\tb","a\\u0009b","a\\tbc"]',
+            function(key,v){return key==="1"?v+"!":v});
+        check(values.join("|")==="a\tb|a\tb!|a\tb|a\tbc","escaped reviver");
+        let rejected=0;
+        for(const bad of ['["a\\tb","a\\tb"x]','["a\\tb","a\\tb','["a\\tb","a\\xb"]']) {
+            try { JSON.parse(bad) } catch(e) { if(e instanceof SyntaxError) rejected++; }
+        }
+        check(rejected===3,"malformed escape reuse");
+        for (const token of ["-0","-0.0","999999999999999","1000000000000000",
+                             "-12345678901234567890123456789","-12.45e-12","9".repeat(500)]) {
+            check(Object.is(JSON.parse(token),Number(token)),"integer scan");
+        }
+        for (const token of ["00","-01","1.","1e","-","0e-"]) {
+            try { JSON.parse(token); throw new Error("accepted "+token) }
+            catch(e){check(e instanceof SyntaxError,"number error")}
+        }
+    )JS");
+}
+
+void hostWritesAndRoots(rockjs::RunOptions options) {
+    Context ctx(std::cout, options);
+    for (int n = 0; n < 24; ++n) {
+        const auto value = std::string(n, 'z') + "文💡";
+        check(ctx.toUtf8(ctx.parseJson("\"" + value + "\"")) == value, "UTF-8 at block boundary");
+    }
+    auto type = ctx.registerHostObjectType();
+    std::weak_ptr<int> weak;
+    {
+        auto token = std::make_shared<int>(41);
+        weak = token;
+        auto object = ctx.makeHostObject(type, token);
+        token.reset();
+        ctx.collectGarbage();
+        check(!weak.expired() && ctx.hostObjectData(type, object), "lost held host object");
+    }
+    ctx.collectGarbage();
+    check(weak.expired(), "idle root retained host data");
+
+    auto row = ctx.evaluateScript("const row={id:1, name:'abc'}; row");
+    auto alias = row;
+    auto id = ctx.makeString(u"id");
+    auto job = ctx.evaluateScript("()=>row.id++");
+    ctx.enqueueJob(job);
+    ctx.setProperty(row, u"id", ctx.makeNumber(7));
+    check(!ctx.hasPendingJobs() && ctx.getProperty(row, u"id").asNumber() == 8, "write jobs");
+    auto otherRealm = ctx.makeRealm();
+    auto text = ctx.evaluateScript(otherRealm, "'跨域'+'🙂'.repeat(3)");
+    ctx.setProperty(row, u"name", text);
+    auto kept = ctx.getProperty(row, u"name");
+    auto make = ctx.evaluateScript("()=>[1,2,3]");
+    auto array = ctx.call(make, {});
+    auto twin = ctx.call(make, {});
+    ctx.setPropertyAtIndex(array, 0, row);
+    for (int i = 0; i < 120; ++i) {
+        ctx.setPropertyByKey(row, id, ctx.makeNumber(i));
+        ctx.setProperty(row, u"name", ctx.makeUtf8String("updated " + std::to_string(i)));
+        ctx.setPropertyAtIndex(array, 1, ctx.makeObject());
+        ctx.setPropertyByKey(array, ctx.makeNumber(2), ctx.makeNumber(i));
+        if (i % 8 == 0)
+            ctx.collectGarbage();
+    }
+    check(ctx.getPropertyAtIndex(twin, 0).asNumber() == 1 &&
+              ctx.getPropertyAtIndex(array, 2).asNumber() == 119 &&
+              ctx.getProperty(ctx.getPropertyAtIndex(array, 0), u"id").asNumber() == 119,
+          "literal sharing");
+    check(ctx.toUtf8(kept) == "跨域🙂🙂🙂" &&
+              ctx.toUtf8(ctx.getProperty(alias, u"name")) == "updated 119",
+          "held handles");
+    for (int n : {0, 6}) {
+        std::vector<Handle> values{ctx.makeNumber(-0.), ctx.makeObject(), ctx.makeString(u"held")};
+        for (int i = 0; i < n; ++i)
+            values.push_back(ctx.makeNumber(i));
+        ctx.setProperty(values[1], u"id", ctx.makeNumber(17));
+        auto call = ctx.makeFunction(u"drop", 3, [&](const auto &, std::span<const Handle> args) {
+            values.clear();
+            for (int i = 0; i < 8; ++i)
+                ctx.makeObject();
+            ctx.collectGarbage();
+            check(std::signbit(args[0].asNumber()) && ctx.toUtf8(args[2]) == "held", "mixed pins");
+            return ctx.getProperty(args[1], u"id");
+        });
+        check(ctx.call(call, values).asNumber() == 17, "mixed arguments");
+    }
+    auto proxy = ctx.evaluateScript("new Proxy(row,{set(t,k,v){t[k]=v+1;return true}})");
+    ctx.setPropertyByKey(proxy, id, ctx.makeNumber(9));
+    check(ctx.getProperty(row, u"id").asNumber() == 10, "proxy write");
+    auto inherited = ctx.evaluateScript("Object.create({set id(v){this.saved=v+2}})");
+    ctx.setProperty(inherited, u"id", ctx.makeNumber(7));
+    check(ctx.getProperty(inherited, u"saved").asNumber() == 9, "inherited write");
+    auto locked = ctx.evaluateScript("Object.freeze({id:1})");
+    auto frozen = ctx.evaluateScript("Object.freeze([1])");
+    expect<rockjs::Error>([&] { ctx.setProperty(locked, u"id", row); }, "locked field");
+    expect<rockjs::Error>([&] { ctx.setPropertyByKey(locked, id, row); }, "locked key");
+    expect<rockjs::Error>([&] { ctx.setPropertyAtIndex(frozen, 0, row); }, "locked element");
+    Context other(std::cout, options);
+    auto foreign = other.makeString(u"id");
+    expect<rockjs::Error>([&] { ctx.setProperty(row, u"id", foreign); }, "foreign input");
+    expect<rockjs::Error>([&] { ctx.setPropertyByKey(row, foreign, row); }, "foreign write key");
+    expect<rockjs::Error>([&] { ctx.setPropertyAtIndex(array, 0, foreign); }, "foreign element");
+}
+
 void garbage(rockjs::RunOptions options) {
     options.memoryLimit = 4 << 20;
     Context ctx(std::cout, options);
@@ -1099,6 +1276,9 @@ int main() {
             forwardingLoops(options);
             compactInputs(options);
             queueAndSearch(options);
+            cyclicReadsAndSorting(options);
+            repeatedJson(options);
+            hostWritesAndRoots(options);
             directReads(options);
             records(options);
             storage(options);
@@ -1109,6 +1289,9 @@ int main() {
             forwardingLoops(options);
             compactInputs(options);
             queueAndSearch(options);
+            cyclicReadsAndSorting(options);
+            repeatedJson(options);
+            hostWritesAndRoots(options);
             directReads(options);
             packedArrays(options);
             dataPaths(options);
@@ -1126,6 +1309,9 @@ int main() {
             forwardingLoops(options);
             compactInputs(options);
             queueAndSearch(options);
+            cyclicReadsAndSorting(options);
+            repeatedJson(options);
+            hostWritesAndRoots(options);
             directReads(options);
         }
     } catch (const std::exception &error) {
