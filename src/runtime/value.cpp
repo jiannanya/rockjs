@@ -137,7 +137,11 @@ void Marker::drain() {
         }
     }
 }
-Heap::Heap() {
+Heap::Heap()
+    : objects(&firstPages), strings(&firstPages), integerWords(&firstPages), integerFourLimbs(&firstPages),
+      integerNineLimbs(&firstPages), integers(&firstPages), regexps(&firstPages), regexpMatches(&firstPages),
+      detailedRegExpMatches(&firstPages), functions(&firstPages), dates(&firstPages), views(&firstPages),
+      symbols(&firstPages), pairedEnvironments(&firstPages), fourSlotEnvironments(&firstPages) {
     if (auto *account = budget.account())
         firstPages.setResource(account);
 }

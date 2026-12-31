@@ -318,22 +318,24 @@ class Heap {
     std::vector<size_t> cellCharges;
     void retainCell(std::unique_ptr<Cell>, size_t bytes);
     CellPagePool firstPages;
-    CellArena<Object> objects{&firstPages};
-    StringArena strings{&firstPages};
+    // Construct arenas in value.cpp, where every payload type is complete.
+    // In-class initializers can instantiate page cleanup here on libstdc++.
+    CellArena<Object> objects;
+    StringArena strings;
     String *accountFlatString(String *);
-    WordIntegerArena integerWords{&firstPages};
-    CellArena<FourLimbInteger> integerFourLimbs{&firstPages};
-    CellArena<NineLimbInteger> integerNineLimbs{&firstPages};
-    CellArena<Integer> integers{&firstPages};
-    CellArena<RegExpObject> regexps{&firstPages};
-    CellArena<MatchArray> regexpMatches{&firstPages};
-    CellArena<DetailedMatchArray> detailedRegExpMatches{&firstPages};
-    CellArena<FunctionObject> functions{&firstPages};
-    CellArena<DateObject> dates{&firstPages};
-    CellArena<ViewObject> views{&firstPages};
-    CellArena<Symbol> symbols{&firstPages};
-    CellArena<EnvWithTwoSlots> pairedEnvironments{&firstPages};
-    CellArena<EnvWithFourSlots> fourSlotEnvironments{&firstPages};
+    WordIntegerArena integerWords;
+    CellArena<FourLimbInteger> integerFourLimbs;
+    CellArena<NineLimbInteger> integerNineLimbs;
+    CellArena<Integer> integers;
+    CellArena<RegExpObject> regexps;
+    CellArena<MatchArray> regexpMatches;
+    CellArena<DetailedMatchArray> detailedRegExpMatches;
+    CellArena<FunctionObject> functions;
+    CellArena<DateObject> dates;
+    CellArena<ViewObject> views;
+    CellArena<Symbol> symbols;
+    CellArena<EnvWithTwoSlots> pairedEnvironments;
+    CellArena<EnvWithFourSlots> fourSlotEnvironments;
     Value packInteger(std::span<const uint32_t>, bool negative);
     void traceCellRelease(const Cell &) const noexcept;
 
