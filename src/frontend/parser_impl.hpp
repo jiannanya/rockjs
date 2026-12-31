@@ -1887,10 +1887,13 @@ template <bool Capture = false> class Parser {
         context.async = grammar.mode == ScriptMode::Async;
         context.strict = module || grammar.strict;
     }
-    Tree recorded(ast::detail::Records &info, bool expression) requires Capture {
+    Tree recorded(ast::detail::Records &info, ast::detail::Goal goal) requires Capture {
+        using Goal = ast::detail::Goal;
         records = &info;
-        if (expression)
-            return expr();
+        if (goal == Goal::Block)
+            return block();
+        if (goal != Goal::Script)
+            return expr(goal == Goal::Assignment ? 2 : 1);
         auto root = script();
         (*records)[*root].start = 0;
         (*records)[*root].end = source.size();

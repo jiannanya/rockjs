@@ -26,6 +26,7 @@ struct Record : Range {
     size_t bodyStart = 0;
     bool computed = false, shorthand = false, word = false;
 };
+enum class Goal { Script, Expression, Assignment, Block };
 struct Records {
     // In this specialization the VM never consumes the tree. The otherwise
     // unused diagnostic slot indexes stable, arena-backed source records.

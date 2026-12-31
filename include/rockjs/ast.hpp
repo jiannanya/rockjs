@@ -102,6 +102,10 @@ Tree parseExpressionAt(std::string_view source, size_t offset, Options = {});
 // Read an expression boundary without constructing the public tree. For
 // embeddings that perform contextual checks on the complete script later.
 size_t expressionEnd(std::string_view source, size_t offset, Options = {});
+// Read one value in a comma-delimited list, or a braced statement block.
+// Both boundaries include their closing delimiter (if any), not trailing trivia.
+size_t assignmentEnd(std::string_view source, size_t offset, Options = {});
+size_t blockEnd(std::string_view source, size_t offset, Options = {});
 void walk(const NodeView &root, const std::function<void(const NodeView &)> &visit);
 // Visit each lexically unresolved identifier once, in source order. The
 // boolean denotes shorthand properties requiring an explicit key on rewrite.

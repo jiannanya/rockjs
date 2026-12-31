@@ -63,18 +63,18 @@ struct Cursor {
 struct Parsed {
     rockjs::SyntaxTree tree;
     Records info;
-    Parsed(std::string_view source, size_t offset, bool expr, Options opts, bool boundaryOnly = false)
+    Parsed(std::string_view source, size_t offset, Goal goal, Options opts, bool boundaryOnly = false)
         : info(tree.memory(), opts.interrupt) {
         if (offset > source.size() || (offset < source.size() && (source[offset] & 0xc0) == 0x80))
             throw std::out_of_range("invalid UTF-8 expression offset");
         auto fragment = source.substr(offset);
         bool wrapped = false;
         try {
-            tree.root = Parser<true>(fragment, "<ast>", tree.memory()).recorded(info, expr);
+            tree.root = Parser<true>(fragment, "<ast>", tree.memory()).recorded(info, goal);
             // The grammar alone accepts cover patterns, invalid jumps and
             // duplicate bindings. Use the same early-error checks as --check
             // before exposing a script to a source transformer. No VM runs.
-            if (!expr) {
+            if (goal == Goal::Script) {
                 checkScript(fragment, "<ast>", true);
             } else if (!boundaryOnly) {
                 wrapped = true;
@@ -547,7 +547,7 @@ struct Tree::Data {
     detail::Parsed parsed;
     const NodeView *root;
     Data(std::string_view input, size_t start, bool expression, Options options)
-        : source(input), parsed(source, start, expression, options),
+        : source(input), parsed(source, start, expression ? detail::Goal::Expression : detail::Goal::Script, options),
           root(detail::Builder{source, start, parsed.tree.memory(), parsed.info, options}.build(
               *parsed.tree)) {}
 };
@@ -566,7 +566,15 @@ Tree parseExpressionAt(std::string_view source, size_t offset, Options options) 
     return Tree(source, offset, true, options);
 }
 size_t expressionEnd(std::string_view source, size_t offset, Options options) {
-    detail::Parsed result(source, offset, true, options, true);
+    detail::Parsed result(source, offset, detail::Goal::Expression, options, true);
+    return offset + result.info[*result.tree].end;
+}
+size_t assignmentEnd(std::string_view source, size_t offset, Options options) {
+    detail::Parsed result(source, offset, detail::Goal::Assignment, options, true);
+    return offset + result.info[*result.tree].end;
+}
+size_t blockEnd(std::string_view source, size_t offset, Options options) {
+    detail::Parsed result(source, offset, detail::Goal::Block, options, true);
     return offset + result.info[*result.tree].end;
 }
 } // namespace rockjs::ast

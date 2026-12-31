@@ -162,28 +162,42 @@ struct Export {
         return obj;
     }
 };
-enum class Mode { Script, Expression, End };
+enum class Mode { Script, Expression, End, AssignmentEnd, BlockEnd, References };
 } // namespace
 
 void install(Context &ctx, const std::atomic<bool> *interrupt) {
     auto api = ctx.makeObject();
     auto add = [&](std::u16string_view name, Mode mode) {
-        const int arity = mode == Mode::Script ? 1 : 2;
+        const int arity = mode == Mode::Script || mode == Mode::References ? 1 : 2;
         auto fn = ctx.makeFunction(
             name, arity, [&ctx, mode, arity, interrupt](const Value &, std::span<const Value> args) {
                 if (args.size() < size_t(arity) || args[0].kind() != Value::Kind::String)
                     throw Error("AST parser expects a source string and an optional offset");
                 const auto source = ctx.toUtf8(args[0]);
                 Offsets offsets(source);
-                const size_t start = mode == Mode::Script ? 0 : offsets.bytes(ctx.toIndex(args[1]));
+                const size_t start = arity == 1 ? 0 : offsets.bytes(ctx.toIndex(args[1]));
                 Options opts{false, interrupt};
                 if (args.size() > size_t(arity) && args[arity].kind() == Value::Kind::Object)
                     opts.preserveParens = ctx.toBoolean(ctx.getProperty(args[arity], u"preserveParens"));
                 try {
                     if (mode == Mode::End)
                         return ctx.makeNumber(offsets.units(expressionEnd(source, start, opts)));
-                    auto tree = mode == Mode::Script ? parse(source, opts)
-                                                     : parseExpressionAt(source, start, opts);
+                    if (mode == Mode::AssignmentEnd)
+                        return ctx.makeNumber(offsets.units(assignmentEnd(source, start, opts)));
+                    if (mode == Mode::BlockEnd)
+                        return ctx.makeNumber(offsets.units(blockEnd(source, start, opts)));
+                    auto tree = arity == 1 ? parse(source, opts) : parseExpressionAt(source, start, opts);
+                    if (mode == Mode::References) {
+                        // Only materialize the free identifiers, not the enclosing tree.
+                        auto list = ctx.makeArray();
+                        std::int64_t i = 0;
+                        freeReferences(tree.root(), [&](const NodeView &ref, bool shorthand) {
+                            auto item = Export{ctx, offsets}.node(ref);
+                            ctx.setProperty(item, u"shorthand", ctx.makeBoolean(shorthand));
+                            ctx.setPropertyAtIndex(list, i++, item);
+                        });
+                        return list;
+                    }
                     return Export{ctx, offsets}.node(tree.root());
                 } catch (const ParseError &e) {
                     auto message = ctx.makeUtf8String(e.what());
@@ -204,6 +218,9 @@ void install(Context &ctx, const std::atomic<bool> *interrupt) {
     add(u"parse", Mode::Script);
     add(u"parseExpressionAt", Mode::Expression);
     add(u"expressionEnd", Mode::End);
+    add(u"assignmentEnd", Mode::AssignmentEnd);
+    add(u"blockEnd", Mode::BlockEnd);
+    add(u"freeReferences", Mode::References);
     auto walkFn = ctx.evaluateScript(R"JS((function walk(node, visit) {
         if (!node || typeof node.type !== 'string') return
         visit(node)

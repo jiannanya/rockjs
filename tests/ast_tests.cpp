@@ -34,6 +34,18 @@ void native() {
     require(count == 2, "empty blocks preserved");
     const std::string source = "中文😀{  ({k: /}/.test(é), value: `x${x}`}).k  }<b>";
     auto start = source.find('{') + 1;
+    const std::string block = "字段😀 { return /[}]/.test(x) ? `a${{b:1}.b}` : '}' /* } */ } Next {}";
+    require(ast::blockEnd(block, block.find('{')) == block.find(" Next"), "block boundary");
+    const std::string list = "词: (x,y) => [x, y, (a,b)], tail";
+    require(ast::assignmentEnd(list, list.find('(')) == list.find(", tail"), "assignment range");
+    require(ast::expressionEnd(list, list.find('(')) == list.size(), "comma expression range");
+    for (const auto bad : {"a", "{", "{/* open", "{ return (x }"}) {
+        try {
+            (void)ast::blockEnd(bad, 0);
+            throw std::runtime_error("invalid block accepted");
+        } catch (const ast::ParseError &) {
+        }
+    }
     auto expression = ast::parseExpressionAt(source, start);
     require(expression.root().typeName() == "MemberExpression" &&
                 expression.root().child("property")->source() == "k" &&
@@ -117,6 +129,15 @@ void script() {
         check(n.expression.type === "BinaryExpression" && n.expression.left.name === "a" &&
               n.expression.right.value === 1 && n.expression.operator === "+", "binary")
         check(ast.expressionEnd(text, 5) === 13, "expression end")
+        const block = "字😀 { const s = /}/; return s.test('}') } Other"
+        check(ast.blockEnd(block, 4) === block.indexOf(" Other"), "block UTF16")
+        const list = "😀 (a,b)=>a+b, c"
+        check(ast.assignmentEnd(list, 3) === list.indexOf(", c"), "assignment UTF16")
+        const sample = "let 名 = '😀'; list.map(x => ({x, 名, extra, value: obj.key}))"
+        const refs = ast.freeReferences(sample)
+        check(refs.length === 3 && refs[0].name === "list" && !refs[0].shorthand &&
+              refs[1].name === "extra" && refs[1].shorthand &&
+              sample.slice(refs[2].start, refs[2].end) === "obj", "free reference ranges")
         const src = "let x = 1, y = {x, [x]: '字', f(a=3){return a}}; const z=()=>x?.a"
         const program = ast.parse(src)
         const props = program.body[0].declarations[1].init.properties

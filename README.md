@@ -290,6 +290,8 @@ ast.walk(ast.parse("let n = 1"), node => { /* node.type, node.start, node.end */
 ```
 
 - `parse` 接受脚本，`parseExpressionAt` 从指定位置读取单个表达式。两者进行语法和上下文检查，不执行输入。节点类型与子字段采用 ESTree 的常用命名。语法版本跟随 RockJS，当前接口不提供模块、注释和 token 列表。正则字面量提供 `raw` 和 `regex`，`value` 为 null。
+- `assignmentEnd(source, offset)` 在顶层逗号之前结束，可用于读取参数列表中的一个值。`blockEnd(source, offset)` 从左花括号读取完整语句块，返回右花括号之后的位置，识别注释、正则和模板字符串中的嵌套结构。两个接口都只解析边界，宿主仍需对最终脚本执行上下文检查。
+- `freeReferences(source)` 返回按源码位置排序的自由标识符数组。每项包含 `name`、`start`、`end` 和标记对象简写的 `shorthand`，无需将整个脚本的 AST 导出到 JavaScript。
 - `expressionEnd` 只读取表达式边界，包含外层括号。嵌入式语言可在生成完整脚本后统一检查上下文，省去构造和导出表达式树的开销。
 - 区间为左闭右开。C++ 的位置使用 UTF-8 字节偏移，JavaScript 的位置使用 UTF-16 码元偏移。语法错误通过 `ParseError` 或 `SyntaxError` 返回，行号从 1 起，列号从 0 起。
 - C++ 调用可通过 `Options::interrupt` 传入中断标志。传给 `install` 的标志必须在 Context 存活期间有效。向 JavaScript 导出整棵树会产生额外对象，批量源码处理建议直接使用 C++ 视图。
