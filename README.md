@@ -261,6 +261,33 @@ ctx.setGCThreshold(0);
 
 脚本可从 `bjson` 或兼容入口 `./bjson.so` 导入内建 Binary JSON 模块。`write(value, references)` 返回 ArrayBuffer，`read(buffer, offset, length, references)` 解码所指定的字节区间。开启 `references` 可在往返时保留对象身份、循环引用和共用的缓冲区。嵌入宿主通过 `RunOptions::hostModules` 启用该模块。
 
+### 限制一次脚本调用的执行时间
+
+`rockjs::InterruptDeadline` 通过 `RunOptions::interruptFlag` 请求中断。在拥有 Context 的线程上设定时限，标志的生命周期要覆盖 Context 和所有使用它的调用。脚本执行到中断检查点时会抛出 `rockjs::HostInterrupt`。
+
+```cpp
+#include <rockjs/engine.hpp>
+#include <rockjs/interrupt_deadline.hpp>
+#include <iostream>
+
+int main() {
+    std::atomic<bool> stop{false};
+    rockjs::RunOptions options;
+    options.interruptFlag = &stop;
+    rockjs::Context js(std::cout, options);
+    try {
+        rockjs::InterruptDeadline limit(stop, std::chrono::milliseconds(50));
+        js.evaluateScript("for (;;) {}");
+    } catch (const rockjs::HostInterrupt &) {
+        std::cout << "timeout\n";
+    }
+    rockjs::InterruptDeadline next(stop, std::chrono::seconds(1));
+    return js.evaluateScript("6 * 7").asNumber() == 42 ? 0 : 1;
+}
+```
+
+新的外层调用会重置标志。嵌套调用遵守较早的截止时间，同一标志上未处理的中断仍然有效。非正时长立即请求中断。等待外部资源的原生回调需要自行检查标志。启用 AST 时，可把同一标志传给 `rockjs::ast::install(js, &stop)`。
+
 ## 可选的语法树接口
 
 配置 `-DROCKJS_ENABLE_AST=ON` 后，`rockjs_engine` 提供 `<rockjs/ast.hpp>`。默认关闭。编译器和源码分析工具各自实例化同一套语法规则，正常执行脚本时无需创建额外的源码位置表。只在调用 `install` 的 Context 中注册 JavaScript 接口。

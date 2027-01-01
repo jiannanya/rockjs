@@ -47,6 +47,7 @@ add_library(rockjs_engine
     src/compiler/polynomial.cpp
     src/compiler/overwrite.cpp
     src/platform/file_read.cpp
+    src/platform/interrupt_deadline.cpp
     src/platform/stack_budget.cpp
     src/platform/memory_account.cpp
     src/platform/transient_memory.cpp
@@ -285,6 +286,10 @@ if(PROJECT_IS_TOP_LEVEL)
         target_include_directories(rockjs_cell_arena_tests PRIVATE src)
         target_link_libraries(rockjs_cell_arena_tests PRIVATE rockjs_engine)
         add_test(NAME rockjs_cell_arena COMMAND rockjs_cell_arena_tests)
+        add_executable(rockjs_deadline_tests tests/interrupt_deadline_tests.cpp)
+        target_link_libraries(rockjs_deadline_tests PRIVATE rockjs_engine Threads::Threads)
+        add_test(NAME rockjs_deadline COMMAND rockjs_deadline_tests)
+        set_tests_properties(rockjs_deadline PROPERTIES TIMEOUT 30)
         add_executable(rockjs_runtime_tests tests/runtime_tests.cpp)
         target_link_libraries(rockjs_runtime_tests PRIVATE rockjs_engine)
         add_test(NAME rockjs_runtime COMMAND rockjs_runtime_tests)
