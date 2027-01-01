@@ -1,4 +1,5 @@
 #include "frontend/lexer.hpp"
+#include "platform/narrow_text.hpp"
 #include "runtime/object_payload.hpp"
 #include "runtime/regexp_unicode.hpp"
 #include "runtime/substitution.hpp"
@@ -156,9 +157,8 @@ Value Machine::replaceWithCompiledRegex(Value rx, Value input, Value replacement
         std::array<char, 10> shortFormat;
         if (subject && !format) {
             const auto wide = formatString->flatWide();
-            if (wide && wide->size() <= shortFormat.size() &&
-                std::all_of(wide->begin(), wide->end(), [](char16_t unit) { return unit <= 255; })) {
-                std::copy(wide->begin(), wide->end(), shortFormat.begin());
+            if (wide && wide->size() <= shortFormat.size() && detail::fitsNarrowText<255>(*wide)) {
+                detail::copyNarrowText(shortFormat.data(), *wide);
                 format.emplace(shortFormat.data(), wide->size());
             }
         }

@@ -877,6 +877,20 @@ void compactInputs(rockjs::RunOptions options) {
         }
     }
     check(ctx.evaluateScript(R"JS((() => {
+        const narrow = "\x00\x7f\x80\xff@*_+-./";
+        const wide = narrow + "\u0100\u1234\ud800\udfff";
+        const bytes = "%00%7F%80%FF@*_+-./";
+        if (escape(narrow) !== bytes || unescape(bytes) !== narrow ||
+            escape(wide) !== bytes + "%u0100%u1234%uD800%uDFFF" || unescape(escape(wide)) !== wide)
+            return false;
+        for (const r of ["\x80", "\xff", "\u0100", "\x00\xff", "\u1234\xff"]) {
+            if (new Uint8Array([1,2]).join(r) !== "1" + r + "2") return false;
+            if ("aba".replace(/a/g, r) !== r + "b" + r) return false;
+            if ("ab".replace(/(a)/, r + "$1") !== r + "ab") return false;
+        }
+        return true;
+    })())JS").asBoolean(), "percent escapes, typed array joins and short regexp replacements preserve code units");
+    check(ctx.evaluateScript(R"JS((() => {
         if (!/[\D]/.test("Z") || /[\D]/.test("7") || !/[\W]/u.test("😀")) return false;
         const literal = new RegExp("ab".repeat(40));
         if (literal.source !== "ab".repeat(40)) return false;

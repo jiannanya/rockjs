@@ -1,3 +1,4 @@
+#include "platform/narrow_text.hpp"
 #include "runtime/object_payload.hpp"
 #include "vm/machine.hpp"
 #include <algorithm>
@@ -61,9 +62,9 @@ Value Machine::joinTypedElements(const TypedView &view, uint32_t length, std::u1
             for (uint32_t i = std::max<uint32_t>(1, live); i < length; ++i)
                 out += delimiter;
     };
-    if (std::all_of(separator.begin(), separator.end(), [](char16_t c) { return c <= 255; })) {
+    if (detail::fitsNarrowText<255>(separator)) {
         std::string out;
-        const std::string delimiter(separator.begin(), separator.end());
+        const auto delimiter = detail::narrowText(separator);
         render(out, std::string_view(delimiter));
         return latin1String(std::move(out));
     }

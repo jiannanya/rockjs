@@ -109,7 +109,7 @@ Value Machine::legacyEscape(Native method, Value value) {
                     auto encoded = legacyEncoding[c];
                     std::memcpy(next, encoded.text, encoded.length);
                     next += encoded.length;
-                } else {
+                } else if constexpr (sizeof(Char) > 1) {
                     *next++ = '%';
                     *next++ = 'u';
                     *next++ = hex[c >> 12];
