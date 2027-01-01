@@ -1,6 +1,6 @@
 #pragma once
 #include "platform/memory_account.hpp"
-#include <algorithm>
+#include "platform/narrow_text.hpp"
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -12,19 +12,8 @@
 #include <utility>
 
 namespace rockjs {
-// Test a block of code units together. Stop at the first wide block so
-// an early non-Latin character avoids scanning the rest of a long string.
 inline bool canNarrowToLatin1(std::u16string_view text) {
-    constexpr size_t block = 16;
-    while (text.size() >= block) {
-        char16_t units = 0;
-        for (size_t i = 0; i < block; ++i)
-            units |= text[i];
-        if (units > 255)
-            return false;
-        text.remove_prefix(block);
-    }
-    return std::all_of(text.begin(), text.end(), [](char16_t c) { return c <= 255; });
+    return detail::fitsNarrowText<255>(text);
 }
 
 // The owning String supplies its immutable length and releases the backing
@@ -55,15 +44,16 @@ template <class Char> union FlatStringStorage {
         constexpr bool narrow = !std::same_as<typename std::remove_cvref_t<Input>::value_type, Char>;
         auto copy = [&](Char *out) {
             if constexpr (narrow)
-                std::copy(text.begin(), text.end(), out);
+                detail::copyNarrowText(out, text);
             else
                 std::memcpy(out, text.data(), text.size() * sizeof(Char));
         };
         if (text.size() > bufferCapacity) {
             std::unique_ptr<Text> value;
-            if constexpr (narrow)
-                value = std::make_unique<Text>(text.begin(), text.end());
-            else
+            if constexpr (narrow) {
+                value = std::make_unique<Text>(text.size(), '\0');
+                copy(value->data());
+            } else
                 value = std::make_unique<Text>(std::forward<Input>(text));
             owned.large = value.get();
             owned.account = activeAccount;

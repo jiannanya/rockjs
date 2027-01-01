@@ -1,5 +1,6 @@
 #include "runtime/regexp.hpp"
 #include "frontend/unicode_identifier.hpp"
+#include "platform/narrow_text.hpp"
 #include "runtime/regexp_case_table.hpp"
 #include "runtime/regexp_properties.hpp"
 #include "runtime/regexp_set.hpp"
@@ -28,7 +29,7 @@ class RegexUndoJournal {
   public:
     RegexUndoJournal(std::vector<uint32_t> &storage, size_t slots, size_t inputLength)
         : words(storage), wide(slots > compactSlots || inputLength >= valueMask) {}
-    size_t size() const { return words.size() >> wide; }
+    size_t size() const { return words.size() >> static_cast<unsigned>(wide); }
     void clear() { words.clear(); }
     void save(int slot, int value) {
         if (size() >= RegexScratch::undoLimit) [[unlikely]]
@@ -43,7 +44,7 @@ class RegexUndoJournal {
         }
     }
     void restore(std::vector<int> &cells, size_t size) {
-        const size_t end = size << wide;
+        const size_t end = size << static_cast<unsigned>(wide);
         if (wide) [[unlikely]] {
             for (size_t i = words.size(); i > end; i -= 2)
                 cells[words[i - 1]] = int(int64_t(words[i - 2]) - 1);
@@ -471,15 +472,15 @@ class RegexCompiler {
         }
         std::sort(src.ranges.begin(), src.ranges.end(),
                   [](auto a, auto b) { return a.first < b.first; });
-        int from = 0;
+        char32_t from = 0;
         for (auto [first, last] : src.ranges) {
             if (from < first)
-                dest.ranges.push_back({char32_t(from), first - 1});
-            from = std::max(from, int(last) + 1);
+                dest.ranges.push_back({from, first - 1});
+            from = std::max(from, char32_t(last + 1));
         }
-        auto max = r.unicode ? 0x10ffffu : 0xffffu;
-        if (unsigned(from) <= max)
-            dest.ranges.push_back({char32_t(from), max});
+        const char32_t max = r.unicode ? 0x10ffffu : 0xffffu;
+        if (from <= max)
+            dest.ranges.push_back({from, max});
     }
     std::optional<UnicodeClassSet> unicodeSetEscape(char16_t c) {
         UnicodeClassSet result;
@@ -1379,7 +1380,7 @@ void Regex::compilePattern(std::u16string pattern) {
     }
     sourceNeedsEscaping = pattern.find_first_of(u"/\r\n\u2028\u2029") != pattern.npos;
     if (narrow)
-        rawSource.emplace<std::string>(pattern.begin(), pattern.end());
+        rawSource.emplace<std::string>(detail::narrowText(pattern));
     else
         rawSource.emplace<std::u16string>(std::move(pattern));
 }

@@ -857,6 +857,36 @@ void storage(rockjs::RunOptions options) {
 
 void compactInputs(rockjs::RunOptions options) {
     Context ctx(std::cout, options);
+    for (size_t n : {7, 15, 16, 17, 31, 32, 33, 255, 256, 257, 4097}) {
+        std::u16string units(n, 0);
+        for (size_t i = 0; i < n; ++i)
+            units[i] = char16_t(i & 255);
+        check(ctx.makeString(units).asString() == units, "all Latin-1 byte values survive narrowing");
+        std::u16string ascii(n, 0);
+        std::string expected(n, 0);
+        for (size_t i = 0; i < n; ++i) {
+            ascii[i] = char16_t(i & 127);
+            expected[i] = static_cast<char>(ascii[i]);
+        }
+        check(ctx.toUtf8(ctx.makeString(ascii)) == expected, "ASCII byte blocks and embedded zeros");
+        for (size_t index : {size_t(0), n / 2, n - 1}) {
+            const auto saved = units[index];
+            units[index] = 0x100;
+            check(ctx.makeString(units).asString() == units, "a wide character prevents narrowing");
+            units[index] = saved;
+        }
+    }
+    check(ctx.evaluateScript(R"JS((() => {
+        if (!/[\D]/.test("Z") || /[\D]/.test("7") || !/[\W]/u.test("😀")) return false;
+        const literal = new RegExp("ab".repeat(40));
+        if (literal.source !== "ab".repeat(40)) return false;
+        for (const n of [3, 40]) {
+            const re = new RegExp("^" + "(a)".repeat(n) + "(b|bc)d$");
+            const m = re.exec("a".repeat(n) + "bcd");
+            if (!m || m[n] !== "a" || m[n+1] !== "bc") return false;
+        }
+        return true;
+    })())JS").asBoolean(), "ASCII pattern and compact and wide capture rollback");
     for (size_t n : {0, 1, 8, 9, 16, 17, 22, 23, 127, 128, 255, 256, 257, 2048}) {
         std::u16string input(n, u'ÿ');
         auto copy = ctx.makeString(input);

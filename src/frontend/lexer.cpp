@@ -2,6 +2,7 @@
 #include "rockjs/engine.hpp"
 #include "frontend/diagnostics.hpp"
 #include "frontend/unicode_identifier.hpp"
+#include "platform/narrow_text.hpp"
 #include "runtime/decimal_parse.hpp"
 #include "runtime/radix_parse.hpp"
 #include <algorithm>
@@ -149,8 +150,16 @@ template <bool combineSurrogates, class Output> void appendUtf8(Output &out, std
     }
 }
 template <bool combineSurrogates> std::string encodeUtf8(std::u16string_view input) {
-    if (std::all_of(input.begin(), input.end(), [](char16_t c) { return c < 128; }))
-        return std::string(input.begin(), input.end());
+    if (input.size() < 16) {
+        char bytes[16];
+        size_t i = 0;
+        for (; i < input.size() && input[i] < 128; ++i)
+            bytes[i] = static_cast<char>(input[i]);
+        if (i == input.size())
+            return std::string(bytes, i);
+    } else if (detail::fitsNarrowText<127>(input)) {
+        return detail::narrowText(input);
+    }
     std::string out;
     appendUtf8<combineSurrogates>(out, input);
     return out;
