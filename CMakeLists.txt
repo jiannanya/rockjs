@@ -234,9 +234,15 @@ option(ROCKJS_WIDE_VALUES "Use a separate tag and payload for JavaScript values"
 if(ROCKJS_WIDE_VALUES)
     target_compile_definitions(rockjs_engine PRIVATE ROCKJS_WIDE_VALUES)
 endif()
-target_compile_options(rockjs_engine PRIVATE
-    "$<$<AND:$<CONFIG:Release>,$<CXX_COMPILER_ID:GNU,Clang,AppleClang>>:-fno-rtti>"
-    "$<$<AND:$<CONFIG:Release>,$<CXX_COMPILER_ID:MSVC>>:/GR->")
+# The engine and its callers both instantiate the public exception types.
+# Mixing RTTI modes gives GCC LTO different vtables for rockjs::Error.
+# Keep the standalone Release optimization for the entire CLI and tests.
+# A parent project supplies its own flags to both sides of the boundary.
+if(PROJECT_IS_TOP_LEVEL)
+    target_compile_options(rockjs_engine PUBLIC
+        "$<$<AND:$<CONFIG:Release>,$<CXX_COMPILER_ID:GNU,Clang,AppleClang>>:-fno-rtti>"
+        "$<$<AND:$<CONFIG:Release>,$<CXX_COMPILER_ID:MSVC>>:/GR->")
+endif()
 target_include_directories(rockjs_engine PUBLIC include PRIVATE src)
 find_package(Threads REQUIRED)
 target_link_libraries(rockjs_engine PRIVATE Threads::Threads)

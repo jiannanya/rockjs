@@ -125,7 +125,9 @@ c++ -pthread main.o build/release/librockjs_engine.a -o demo-c
 
 ### 嵌入 C++ 程序
 
-嵌入程序包含 `rockjs/engine.hpp` 并链接 `rockjs_engine`。每次调用 `run` 都创建独立的全局环境。输出写入调用方提供的流，未捕获的脚本异常通过 `rockjs::Error` 返回宿主。
+嵌入程序包含 `rockjs/engine.hpp` 并链接 `rockjs_engine`。通过 CMake `add_subdirectory` 接入时，RockJS 沿用上层工程的 RTTI 设置。宿主与引擎都要实例化公共异常类型，因此单独设置编译选项时要让两边的 RTTI 模式一致。独立构建的 Release 程序和测试继续关闭 RTTI。
+
+每次调用 `run` 都创建独立的全局环境。输出写入调用方提供的流，未捕获的脚本异常通过 `rockjs::Error` 返回宿主。
 
 ```cpp
 #include <rockjs/engine.hpp>
