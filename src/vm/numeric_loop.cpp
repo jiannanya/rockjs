@@ -7,6 +7,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <exception>
 #include <functional>
 namespace rockjs {
 namespace {

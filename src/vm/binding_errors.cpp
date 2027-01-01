@@ -1,5 +1,6 @@
 #include "runtime/property_access.hpp"
 #include "vm/machine.hpp"
+#include <exception>
 
 namespace rockjs {
 // Keep naming and formatting off the interpreter's normal read/write paths.

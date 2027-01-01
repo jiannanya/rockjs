@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <type_traits>
 #include <variant>
 
