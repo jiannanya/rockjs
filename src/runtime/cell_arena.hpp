@@ -17,9 +17,13 @@ namespace rockjs {
 template<class T, bool markInPage = false> class CellArena {
     static constexpr size_t compactPageAlignment = 4096;
     static constexpr size_t smallPagesPerArena = 4;
-    static constexpr size_t usualAlignment = std::max({alignof(T), alignof(uint64_t), alignof(void *)});
     struct NoPageMarks {};
-    struct alignas(usualAlignment) Page {
+    // Heap declares arenas for forward-declared cell types. An alignment
+    // specifier on Page itself forces MSVC to inspect T at that point.
+    // Align the first field instead so only instantiating the page layout
+    // needs a complete T, with the same header size and slot alignment.
+    struct Page {
+        static constexpr size_t usualAlignment = std::max({alignof(T), alignof(uint64_t), alignof(void *)});
         static_assert(!markInPage || usualAlignment <= compactPageAlignment);
         static constexpr size_t blockBytes = 16 * 1024;
         static constexpr size_t headerSpace = 64;
@@ -36,7 +40,7 @@ template<class T, bool markInPage = false> class CellArena {
         static constexpr size_t maxGroups = (maxSlots + 63) / 64;
         static constexpr size_t allocationAlignment = markInPage ? compactPageAlignment : usualAlignment;
 
-        std::array<uint64_t, maxGroups> occupied{};
+        alignas(usualAlignment) std::array<uint64_t, maxGroups> occupied{};
         [[no_unique_address]] std::conditional_t<markInPage, std::array<uint64_t, maxGroups>, NoPageMarks> marked{};
         std::pmr::memory_resource *resource;
         std::byte *storage;
@@ -253,6 +257,7 @@ template<class T, bool markInPage = false> class CellArena {
         return usage;
     }
     template<class... Args> T *make(Args &&...args) {
+        static_assert(alignof(Page) == Page::usualAlignment);
         static_assert(!Page::packBlock || sizeof(Page) + Page::maxSlots * sizeof(T) <= Page::blockBytes);
         static_assert(!markInPage || sizeof(Page) + Page::maxSlots * sizeof(T) <= compactPageAlignment);
         if (available.empty())
