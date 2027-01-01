@@ -89,7 +89,8 @@ Value Machine::hostFilesystemBuiltin(Native method, std::span<const Value> args)
         const auto accessed = uint64_t(hostInt64(number(arg(1))));
         const auto modified = uint64_t(hostInt64(number(arg(2))));
 #ifdef _WIN32
-        const __utimbuf64 times{int64_t(accessed / 1000), int64_t(modified / 1000)};
+        // The Microsoft CRT takes a mutable buffer, unlike POSIX utimes.
+        __utimbuf64 times{int64_t(accessed / 1000), int64_t(modified / 1000)};
         const auto result = _wutime64(file.c_str(), &times);
 #else
         const timeval times[] = {fileTime(accessed), fileTime(modified)};
